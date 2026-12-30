@@ -47,24 +47,19 @@
 
 ### 发布
 
-- 模式：`single-exe-native`（本机无静态 Win32，改用 Win32 原生 源码自行编译）。
-- 静态 Win32：`F:\qt5-static`，MSVC v142 + x86 + `-static-runtime`（`/MT`），
-  含 `Win32::QWindowsIntegrationPlugin` 与 `Win32::QOffscreenIntegrationPlugin`；
-  构建流程固化在 `tools\（已移除的静态 Qt 构建脚本）`。
-- `dist\扳手.exe`：2,744,832 字节，SHA256
-  `BAA2F9354CBB4C93BAA36143AA03C26B90919CC9C48588644BF977A44B3E05BB`。
+- 模式：`single-exe-native`（Win32 原生源码，MSVC 14.4x x86 + 静态 `/MT`）。
+- 构建：`tools\build_release.ps1` 直接生成 `dist\扳手.exe`，不依赖 Qt 或 VC 运行库。
+- `dist\扳手.exe`：2,899,968 字节，SHA256
+  `89F9FDA6EE1B0C2AF53A5914C8190A78932E888045E215930643547272419537`。
 - 导入审计（`tools\check_single_exe.ps1`）：PE32/x86、最低系统 6.1，仅
-  ADVAPI32/BCRYPT/DBGHELP/DWMAPI/GDI32/IMM32/KERNEL32/NETAPI32/OLE32/
-  OLEAUT32/SHELL32/USER32/USERENV/UXTHEME/VERSION/WINMM/WS2_32/WTSAPI32，
+  BCRYPT/COMCTL32/COMDLG32/DBGHELP/GDI32/KERNEL32/OLE32/SHELL32/USER32/VERSION，
   无 Win32*.dll、VCRUNTIME140、MSVCP140、CONCRT140、UCRTBASE。
 - 空目录独立运行：仅复制 `扳手.exe` 到空目录，`--startup-smoke-*` 返回 0，
   `qtPlatform=windows`、八页齐备、`gameMemoryWrites=false`。
 - `dist\release.json` 记录模式、SHA 与单文件清单；`dist\verify-release.json`
-  为 `success=true`：PE32/x86、版本资源、SHA、399 契约终态、启动自检、
-  6.5 证据 25 bundles。
+  为 `success=true`：PE32/x86、版本资源、SHA、399 契约终态、启动自检。
 - 旧 `portable-dynamic-qt` 产物归档至 `dist\_legacy-portable-dynamic-qt\`。
-- `tools\（已移除的静态 Qt 构建脚本）`、`tools\build_release.ps1`、
-  `tools\verify_release.ps1` 均已实际执行通过。
+- `tools\build_release.ps1`、`tools\verify_release.ps1` 均已实际执行通过。
 
 ### 本轮修复的构建/打包缺陷
 

@@ -10,6 +10,8 @@
 #include <commdlg.h>
 #include <algorithm>
 #include <cstdlib>
+#include <cstring>
+#include <iomanip>
 #include <sstream>
 
 namespace banshou {
@@ -21,25 +23,10 @@ constexpr size_t kBattleCount = 250;
 std::wstring fromUtf8(const std::string &value) { return wide(value); }
 
 std::wstring gameText(const std::shared_ptr<MemorySession> &session,
-                      uint32_t address, size_t width) {
-  const auto bytes = session->read(address, width);
-  const auto end = std::find(bytes.begin(), bytes.end(), uint8_t(0));
-  if (end == bytes.begin())
-    return {};
-  const int count = int(end - bytes.begin());
-  for (UINT codePage : {UINT(54936), UINT(936), UINT(CP_UTF8)}) {
-    const int needed = MultiByteToWideChar(
-        codePage, MB_ERR_INVALID_CHARS, reinterpret_cast<LPCCH>(bytes.data()),
-        count, nullptr, 0);
-    if (!needed)
-      continue;
-    std::wstring out(size_t(needed), L'\0');
-    MultiByteToWideChar(codePage, MB_ERR_INVALID_CHARS,
-                        reinterpret_cast<LPCCH>(bytes.data()), count,
-                        out.data(), needed);
-    return out;
-  }
-  return L"名称解码失败";
+                      uint32_t address, size_t width,
+                      bool actualAddress = false) {
+  return decodeGameText(actualAddress ? session->readActual(address, width)
+                                      : session->read(address, width));
 }
 
 std::wstring legacyTableText(const Bytes &data, size_t offset, size_t width) {
@@ -72,23 +59,11 @@ std::wstring hexAddress(uint32_t value) {
   return stream.str();
 }
 
-std::wstring nativePersonNameImpl(const std::shared_ptr<MemorySession> &session,
-                                  const EngineProfile &profile, uint16_t id) {
-  const auto base = profile.address("person_names", 0);
-  const auto stride = profile.limit("person_name_stride", 16);
-  const auto width = profile.limit("person_name_size", 8);
-  if (!base)
-    return L"人物" + std::to_wstring(id);
-  try {
-    auto name = gameText(session,
-                         checkedAddress(base, uint64_t(id) * stride, width),
-                         width);
-    if (name.empty() || name == L"非法字符")
-      name = L"人物" + std::to_wstring(id);
-    return name;
-  } catch (...) {
-    return L"人物" + std::to_wstring(id);
-  }
+std::wstring hex6(uint32_t value) {
+  std::wostringstream stream;
+  stream << std::hex << std::uppercase << std::setw(6) << std::setfill(L'0')
+         << value;
+  return stream.str();
 }
 
 const char *const kPatchKeys[] = {
@@ -108,7 +83,172 @@ std::wstring warehouseRowText(uint16_t item, uint32_t itemCount,
 }
 
 std::wstring Win32Business::nativePersonName(uint16_t id) const {
-  return nativePersonNameImpl(session(), profile(), id);
+  return personName(id);
+}
+
+std::wstring Win32Business::nativeItemName(uint16_t id) const {
+  return itemName(id);
+}
+
+std::wstring Win32Business::personName(uint16_t id) const {
+  if (personNameCache_.empty())
+    loadPersonNames();
+  const auto found = personNameCache_.find(id);
+  return found == personNameCache_.end()
+             ? L"人物" + std::to_wstring(id)
+             : found->second;
+}
+
+std::wstring Win32Business::itemName(uint16_t id) const {
+  if (itemNameCache_.empty())
+    loadItemNames();
+  const auto found = itemNameCache_.find(id);
+  return found == itemNameCache_.end()
+             ? L"物品" + std::to_wstring(id)
+             : found->second;
+}
+
+std::wstring Win32Business::consumableName(uint16_t id) const {
+  const auto profile = this->profile();
+  const auto recordCount = profile.limit(
+      "item_record_count", profile.limit("item_count", 255));
+  if (id >= recordCount)
+    return L"空闲";
+  if (itemNameCache_.empty())
+    loadItemNames();
+  const auto found = itemNameCache_.find(id);
+  if (found == itemNameCache_.end())
+    return L"空闲";
+  // loadItemNames fills missing rows with "物品N"; those are empty slots for
+  // the consumable list, matching Python's "空闲" marker.
+  if (found->second.rfind(L"物品", 0) == 0)
+    return L"空闲";
+  return found->second;
+}
+
+void Win32Business::loadPersonNames() const {
+  personNameCache_.clear();
+  auto session = this->session();
+  if (!session)
+    return;
+  const auto profile = this->profile();
+  const auto count =
+      std::min<uint32_t>(profile.limit("person_count", 1024), 1024);
+  uint32_t pointer = 0;
+  try {
+    pointer = session->u(profile.address("person_pointer", 0x004CEA00), 4);
+  } catch (...) {
+  }
+  if (!pointer) {
+    for (uint32_t i = 0; i < count; ++i)
+      personNameCache_[uint16_t(i)] = L"人物" + std::to_wstring(i);
+    return;
+  }
+  for (uint32_t i = 0; i < count; ++i) {
+    std::wstring name;
+    try {
+      name = gameText(
+          session,
+          checkedAddress(pointer, uint64_t(i) * 0x48 + 8, 8), 8);
+    } catch (...) {
+    }
+    if (name.empty() || name == L"非法字符")
+      name = L"人物" + std::to_wstring(i);
+    personNameCache_[uint16_t(i)] = name;
+  }
+}
+
+void Win32Business::loadItemNames() const {
+  itemNameCache_.clear();
+  auto session = this->session();
+  if (!session)
+    return;
+  const auto profile = this->profile();
+  const auto itemCount =
+      std::min<uint32_t>(profile.limit("item_count", 255), 512);
+  const auto recordCount =
+      std::min<uint32_t>(profile.limit("item_record_count", itemCount), 512);
+  const auto consumableNameCount = std::min<uint32_t>(
+      profile.limit("consumable_ui_id_max", itemCount) + 1, recordCount);
+  const auto nameCount =
+      std::min<uint32_t>(std::max(itemCount, consumableNameCount), 512);
+  const auto nameSize = profile.limit("item_name_size", 12);
+  const auto root = parentPath(session->imagePath);
+  Bytes dataFile, starFile;
+  if (profile.version == EngineVersion::V64 ||
+      profile.version == EngineVersion::V65 ||
+      profile.version == EngineVersion::V66) {
+    try {
+      dataFile = readFile(root + L"\\Data.e5");
+    } catch (...) {
+    }
+    try {
+      starFile = readFile(root + L"\\Star.e5");
+    } catch (...) {
+    }
+  }
+  constexpr size_t kRowSize = 25;
+  constexpr size_t kLowOffset = 33164;
+  constexpr uint32_t kLowCount = 104;
+  constexpr uint32_t kHighCount = 152;
+  constexpr size_t kExtensionOffset = 3800;
+  constexpr uint32_t kExtensionCount = 256;
+  const auto readRow = [&](uint32_t id, Bytes &row) -> bool {
+    const Bytes *source = nullptr;
+    size_t offset = 0;
+    if (id < kLowCount) {
+      source = &dataFile;
+      offset = kLowOffset + size_t(id) * kRowSize;
+    } else if (id < kLowCount + kHighCount) {
+      source = &starFile;
+      offset = size_t(id - kLowCount) * kRowSize;
+    } else if (id < kLowCount + kHighCount + kExtensionCount) {
+      source = &starFile;
+      offset = kExtensionOffset +
+               size_t(id - kLowCount - kHighCount) * kRowSize;
+    } else {
+      return false;
+    }
+    if (offset > source->size() || kRowSize > source->size() - offset)
+      return false;
+    row.assign(source->begin() + offset, source->begin() + offset + kRowSize);
+    return true;
+  };
+  for (uint32_t i = 0; i < nameCount; ++i) {
+    Bytes row;
+    if (!readRow(i, row))
+      continue;
+    auto name = legacyTableText(row, 0, std::min<size_t>(nameSize, 25));
+    if (!name.empty() && name != L"非法字符")
+      itemNameCache_[uint16_t(i)] = name;
+  }
+  const auto table = profile.address("item_table", 0);
+  const auto stride = profile.limit("item_stride", 25);
+  if (table && stride) {
+    for (uint32_t i = 0; i < nameCount; ++i) {
+      if (itemNameCache_.find(uint16_t(i)) != itemNameCache_.end())
+        continue;
+      try {
+        auto name = gameText(
+            session,
+            checkedAddress(table, uint64_t(i) * stride, nameSize), nameSize);
+        if (!name.empty() && name != L"非法字符")
+          itemNameCache_[uint16_t(i)] = name;
+      } catch (...) {
+      }
+    }
+  }
+  for (uint32_t i = 0; i < nameCount; ++i)
+    if (itemNameCache_.find(uint16_t(i)) == itemNameCache_.end())
+      itemNameCache_[uint16_t(i)] = L"物品" + std::to_wstring(i);
+}
+
+std::vector<std::wstring> Win32Business::jobNames() const {
+  if (!jobNamesLoaded_) {
+    jobNameCache_ = readJobNames(session(), profile());
+    jobNamesLoaded_ = true;
+  }
+  return jobNameCache_;
 }
 
 void Win32Business::populateCatalogs() {
@@ -116,61 +256,89 @@ void Win32Business::populateCatalogs() {
   if (!session)
     return;
   const auto profile = this->profile();
-  const auto itemCount = std::min<uint32_t>(profile.limit("item_count", 255), 255);
+  loadPersonNames();
+  loadItemNames();
+
+  const auto personCount =
+      std::min<uint32_t>(profile.limit("person_count", 1024), 1024);
+  window_.clearControl(L"listview_data");
+  for (uint32_t i = 0; i < personCount; ++i)
+    window_.addList(L"listview_data",
+                    std::to_wstring(i) + L"：" + personName(uint16_t(i)), i);
+  if (window_.listCount(L"listview_data") > 0)
+    SendMessageW(window_.control(L"listview_data"), LB_SETCURSEL, 0, 0);
+
+  const bool extendedEffects = profile.limit("effect_stride", 8) >= 16;
+  const wchar_t *personCombos[] = {
+      L"war_input_1",     L"power_input_1_1", L"power_input_1_2",
+      L"power_input_1_3", L"power_input_2_1", L"power_input_2_4",
+      L"mk_input_1_1",    L"mk_input_1_3",    L"mk_input_1_5",
+      L"mk_input_1_7",    L"mk_input_1_9"};
+  for (const wchar_t *name : personCombos) {
+    window_.clearControl(name);
+    for (uint32_t i = 0; i < personCount; ++i)
+      window_.addCombo(name,
+                       std::to_wstring(i) + L"：" + personName(uint16_t(i)),
+                       i);
+    if (wcscmp(name, L"war_input_1") != 0)
+      window_.addCombo(name, L"空", personCount);
+  }
+  if (extendedEffects) {
+    // 6.6 扩展布局里 power_input_1_4 是第 4 个角色槽，不是兵种。
+    window_.clearControl(L"power_input_1_4");
+    for (uint32_t i = 0; i < personCount; ++i)
+      window_.addCombo(L"power_input_1_4",
+                       std::to_wstring(i) + L"：" + personName(uint16_t(i)),
+                       i);
+    window_.addCombo(L"power_input_1_4", L"空", personCount);
+  }
+
+  const auto itemCount =
+      std::min<uint32_t>(profile.limit("item_count", 255), 255);
+  const auto equipmentCount = std::min<uint32_t>(
+      profile.limit("equipment_count", itemCount), 255);
+  const wchar_t *equipmentCombos[] = {
+      L"data_input_32",   L"data_input_35",   L"data_input_38",
+      L"power_input_2_2", L"power_input_2_5", L"power_input_3_1",
+      L"power_input_3_2", L"power_input_3_3", L"power_input_3_5",
+      L"power_input_3_6", L"power_input_3_7"};
+  for (const wchar_t *name : equipmentCombos) {
+    window_.clearControl(name);
+    for (uint32_t i = 0; i < equipmentCount; ++i)
+      window_.addCombo(name,
+                       std::to_wstring(i) + L"：" + itemName(uint16_t(i)), i);
+    window_.addCombo(name, L"空", 0xff);
+  }
 
   window_.clearControl(L"item_input_1");
   for (uint32_t i = 0; i < itemCount; ++i)
     window_.addCombo(L"item_input_1",
-                     std::to_wstring(i) + L"：" + nativeItemName(i), i);
+                     std::to_wstring(i) + L"：" + itemName(uint16_t(i)), i);
   window_.addCombo(L"item_input_1", L"空", 0xff);
   window_.setComboIndex(L"item_input_1", int(itemCount));
 
+  const auto jobs = jobNames();
   window_.clearControl(L"data_input_31");
-  const auto jobs = profile.limit("effect_job_count", 80);
-  const auto jobNames = profile.address("job_names", 0);
-  for (uint32_t i = 0; i < jobs; ++i) {
-    std::wstring name;
-    if (jobNames) {
-      try {
-        name = gameText(session,
-                        checkedAddress(jobNames, uint64_t(i) * 16, 16), 15);
-      } catch (...) {
-      }
-    }
-    if (name.empty())
-      name = L"兵种" + std::to_wstring(i);
-    window_.addCombo(L"data_input_31", std::to_wstring(i) + L"：" + name, i);
-  }
-  window_.addCombo(L"data_input_31", L"空", 0xff);
+  for (size_t i = 0; i < jobs.size(); ++i)
+    window_.addCombo(L"data_input_31", std::to_wstring(i) + L"：" + jobs[i],
+                     i);
+  // 与 Python 一致：人物页兵种下拉不追加“空”项。
 
   for (const wchar_t *name : {L"power_input_1_9", L"power_input_1_11"}) {
     window_.clearControl(name);
-    for (uint32_t i = 0; i < jobs; ++i)
-      window_.addCombo(name, L"兵种" + std::to_wstring(i), i);
+    for (size_t i = 0; i < jobs.size(); ++i)
+      window_.addCombo(name, std::to_wstring(i) + L"：" + jobs[i], i);
     window_.addCombo(name, L"空", 0xff);
   }
-  updateEffectLayout();
-}
-
-std::wstring Win32Business::nativeItemName(uint16_t id) const {
-  auto session = this->session();
-  if (!session)
-    return L"物品" + std::to_wstring(id);
-  const auto table = profile().address("item_table", 0);
-  if (!table)
-    return L"物品" + std::to_wstring(id);
-  try {
-    auto name = gameText(
-        session,
-        checkedAddress(table, uint64_t(id) * 25,
-                       profile().limit("item_name_size", 12)),
-        profile().limit("item_name_size", 12));
-    if (name.empty())
-      name = L"物品" + std::to_wstring(id);
-    return name;
-  } catch (...) {
-    return L"物品" + std::to_wstring(id);
+  if (!extendedEffects) {
+    // 旧版天赋页使用 power_input_1_4 作为兵种下拉。
+    window_.clearControl(L"power_input_1_4");
+    for (size_t i = 0; i < jobs.size(); ++i)
+      window_.addCombo(L"power_input_1_4", std::to_wstring(i) + L"：" + jobs[i],
+                       i);
+    window_.addCombo(L"power_input_1_4", L"空", 0xff);
   }
+  updateEffectLayout();
 }
 
 void Win32Business::refreshPeople() {
@@ -179,12 +347,10 @@ void Win32Business::refreshPeople() {
     return;
   if (window_.listCount(L"listview_data") == 0) {
     const auto count = profile().limit("person_count", 1024);
-    const auto nameBase = profile().address("person_names", 0);
     for (uint32_t id = 0; id < count && id < kPersonCount; ++id) {
-      window_.addList(L"listview_data",
-                      std::to_wstring(id) + L"：" +
-                          nativePersonNameImpl(session, profile(), uint16_t(id)),
-                      id);
+      window_.addList(
+          L"listview_data",
+          std::to_wstring(id) + L"：" + personName(uint16_t(id)), id);
     }
     if (window_.listSelection(L"listview_data") < 0 &&
         window_.listCount(L"listview_data") > 0)
@@ -220,14 +386,20 @@ void Win32Business::loadPerson() {
                     values[i]);
   }
   window_.setChecked(L"data_input_11", record.ours == 0);
-  window_.selectComboData(L"data_input_31", record.job);
-  window_.selectComboData(L"data_input_32", record.weapon);
-  window_.selectComboData(L"data_input_35", record.armor);
-  window_.selectComboData(L"data_input_38", record.accessory);
+  const auto select = [&](const wchar_t *name, uint64_t value) {
+    if (!window_.selectComboData(name, value))
+      window_.setComboIndex(name, -1);
+  };
+  select(L"data_input_31", record.job);
+  select(L"data_input_32", record.weapon);
+  select(L"data_input_35", record.armor);
+  select(L"data_input_38", record.accessory);
   const bool meritAvailable = id < profile().limit("merit_count", 102);
   for (wchar_t suffix : {'1', '2', '3', '4', '5'}) {
     const std::wstring name = std::wstring(L"data_input_2") + suffix;
     window_.setEnabled(name.c_str(), meritAvailable);
+    if (!meritAvailable)
+      window_.setText(name.c_str(), L"");
   }
 }
 
@@ -256,7 +428,8 @@ void Win32Business::savePerson() {
                         profile().version == EngineVersion::V65 ||
                         profile().version == EngineVersion::V63MP;
   record.mp = uint16_t(get(10, expanded ? 0xffff : 0xff));
-  record.ours = window_.checked(L"data_input_11") ? 0 : 0xff;
+  record.ours = mergeOursFlag(record.ours,
+                              window_.checked(L"data_input_11"));
   record.level = uint8_t(get(12, 0xff));
   record.exp = uint8_t(get(13, 0xff));
   for (size_t i = 0; i < record.baseStats.size(); ++i)
@@ -275,10 +448,14 @@ void Win32Business::savePerson() {
   record.weaponExp = uint8_t(get(34, 0xff));
   record.armorLevel = uint8_t(get(36, 0xff));
   record.armorExp = uint8_t(get(37, 0xff));
-  record.job = uint8_t(window_.comboData(L"data_input_31", 0xff));
-  record.weapon = uint8_t(window_.comboData(L"data_input_32", 0xff));
-  record.armor = uint8_t(window_.comboData(L"data_input_35", 0xff));
-  record.accessory = uint8_t(window_.comboData(L"data_input_38", 0xff));
+  const auto comboOrKeep = [&](const wchar_t *name, uint8_t current) {
+    const auto value = window_.comboData(name, 0xffff);
+    return value > 0xff ? current : uint8_t(value);
+  };
+  record.job = comboOrKeep(L"data_input_31", record.job);
+  record.weapon = comboOrKeep(L"data_input_32", record.weapon);
+  record.armor = comboOrKeep(L"data_input_35", record.armor);
+  record.accessory = comboOrKeep(L"data_input_38", record.accessory);
 
   if (profile().version == EngineVersion::V64 ||
       profile().version == EngineVersion::V65 ||
@@ -304,10 +481,18 @@ void Win32Business::recalculatePerson() {
   if (!session || row < 0)
     throw Error("未选择人物");
   const auto id = window_.listData(L"listview_data", row);
-  const auto base = session->u(profile().address("person_pointer", 0x004CEA00), 4);
+  auto profileValue = profile();
+  const auto base =
+      session->u(profileValue.address("person_pointer", 0x004CEA00), 4);
   const auto address = checkedAddress(base, uint64_t(id) * 0x48, 0x48);
   const auto before = session->read(address, 0x48);
-  RemoteServices(session, profile()).recalculate(address);
+  const auto meritBase = profileValue.address("merit", 0x00508000);
+  const auto meritCount = profileValue.limit("merit_count", 102);
+  const auto meritAddress = checkedAddress(meritBase, uint64_t(id) * 10, 10);
+  const bool hasMerit = id < meritCount;
+  const auto meritBefore =
+      hasMerit ? session->read(meritAddress, 10) : Bytes();
+  RemoteServices(session, profileValue).recalculate(address);
   const auto after = session->read(address, 0x48);
   std::vector<std::string> changed;
   const struct Range {
@@ -324,6 +509,8 @@ void Win32Business::recalculatePerson() {
   if (before[0x2D] != after[0x2D] &&
       !(before[0x2C] >= 60 && after[0x2D] == 0xff))
     changed.push_back("经验");
+  if (hasMerit && session->read(meritAddress, 10) != meritBefore)
+    changed.push_back("功勋");
   loadPerson();
   if (!changed.empty()) {
     std::string message = "人物能力重算意外修改了";
@@ -359,25 +546,37 @@ void Win32Business::refreshBattle(bool full) {
     return;
   (void)full;
   const auto profile = this->profile();
-  const auto total = profile.limit("battle_ours", 20) +
-                     profile.limit("battle_friends", 40) +
-                     profile.limit("battle_enemies", 190);
-  const int previous = window_.listSelection(L"listview_war");
+  const auto ours = profile.limit("battle_ours", 20);
+  const auto friends = profile.limit("battle_friends", 40);
+  const auto enemies = profile.limit("battle_enemies", 190);
+  const bool showOurs = window_.checked(L"war_kind_1");
+  const bool showFriends = window_.checked(L"war_kind_2");
+  const bool showEnemies = window_.checked(L"war_kind_3");
+  const size_t selected = selectedSlot(window_, L"listview_war");
   window_.clearControl(L"listview_war");
   BattleService battle(session, profile);
-  for (uint32_t slot = 0; slot < total && slot < kBattleCount; ++slot) {
+  int restoreRow = -1;
+  const uint32_t total = std::min<uint32_t>(ours + friends + enemies, kBattleCount);
+  for (uint32_t slot = 0; slot < total; ++slot) {
     const auto record = battle.read(slot);
     if (record.dataId == 0xffff)
       continue;
-    window_.addList(L"listview_war",
-                    std::to_wstring(slot) + L"：" +
-                        std::to_wstring(record.dataId) + L"：" +
-                        nativePersonNameImpl(session, profile, record.dataId),
-                    slot);
+    // Python filters by the unit's faction byte, not by the slot range.
+    if (!((showOurs && record.faction == 0) ||
+          (showFriends && record.faction == 1) ||
+          (showEnemies && record.faction >= 2)))
+      continue;
+    const int row = window_.addList(L"listview_war",
+                                    std::to_wstring(record.displaySlot) + L"/" +
+                                        std::to_wstring(record.dataId) + L"：" +
+                                        personName(record.dataId),
+                                    slot);
+    if (slot == selected)
+      restoreRow = row;
   }
   if (window_.listCount(L"listview_war") > 0)
     SendMessageW(window_.control(L"listview_war"), LB_SETCURSEL,
-                 WPARAM(std::min(previous, window_.listCount(L"listview_war") - 1)), 0);
+                 WPARAM(restoreRow >= 0 ? restoreRow : 0), 0);
   loadBattle();
 }
 
@@ -449,10 +648,10 @@ void Win32Business::loadBattle() {
     const auto candidate = battle.read(i);
     if (candidate.dataId == 0xffff)
       continue;
-    const int row = window_.addList(
+    const int row = window_.addCombo(
         L"war_input_12",
         std::to_wstring(candidate.displaySlot) + L"：" +
-            nativePersonNameImpl(session, profile, candidate.dataId),
+            personName(candidate.dataId),
         i);
     if (i == record.targetSlot)
       targetIndex = row;
@@ -481,6 +680,9 @@ void Win32Business::loadBattle() {
   window_.setEnabled(L"war_life", revivable);
   window_.setEnabled(L"war_input_9", revivable);
   window_.setEnabled(L"war_input_10", revivable);
+  const bool friendFaction = window_.checked(L"war_kind_2");
+  window_.setVisible(L"war_46", friendFaction);
+  window_.setVisible(L"war_input_46", friendFaction);
 }
 
 void Win32Business::saveBattle() {
@@ -495,33 +697,33 @@ void Win32Business::saveBattle() {
                   1) &
        1) != 0;
   auto record = service.read(slot);
-  const auto oldDirection = record.direction;
-  record.dataId = uint16_t(window_.comboData(L"war_input_1", 0xffff));
+  const bool directionRequested = window_.comboIndex(L"war_input_16") > 0;
+  if (window_.comboIndex(L"war_input_1") >= 0)
+    record.dataId =
+        uint16_t(window_.comboData(L"war_input_1", record.dataId));
   record.hp = uint32_t(window_.number(L"war_input_2", UINT32_MAX, "当前HP"));
   record.mp = uint32_t(window_.number(L"war_input_3", UINT32_MAX, "当前MP"));
   record.sp = uint8_t(window_.number(L"war_input_4", 0xff, "当前SP"));
   record.x = uint8_t(window_.number(L"war_input_9", 0xff, "X坐标"));
   record.y = uint8_t(window_.number(L"war_input_10", 0xff, "Y坐标"));
-  record.action = window_.checked(L"war_input_15")
-                      ? uint8_t(record.action | 6)
-                      : uint8_t(record.action & 0xf8);
+  record.action = mergeActionFlag(record.action,
+                                  window_.checked(L"war_input_15"));
   if (window_.comboIndex(L"war_input_16") > 0)
     record.direction = uint8_t(window_.comboIndex(L"war_input_16") - 1);
 
   const bool expanded = expandedHealth(session, profile);
-  record.health = 0;
   if (expanded) {
+    record.health = 0;
     for (int i = 0; i < 4; ++i) {
       const std::wstring digit = L"war_input_" + std::to_wstring(51 + i);
       record.health |= uint8_t((window_.number(digit.c_str(), 3, "健康状态") & 3)
                                << (i * 2));
     }
   } else {
-    for (int i = 0; i < 4; ++i) {
-      const std::wstring box = L"war_input_" + std::to_wstring(5 + i);
-      if (window_.checked(box.c_str()))
-        record.health |= uint8_t(2u << i);
-    }
+    record.health = mergeLegacyHealth(
+        record.health, window_.checked(L"war_input_5"),
+        window_.checked(L"war_input_6"), window_.checked(L"war_input_7"),
+        window_.checked(L"war_input_8"));
   }
   const wchar_t *buffCombos[] = {L"war_input_17", L"war_input_18",
                                  L"war_input_19", L"war_input_20",
@@ -543,10 +745,12 @@ void Win32Business::saveBattle() {
     static const uint8_t aiValues[] = {3, 1, 2, 0, 0, 4, 4};
     const int strategy = std::clamp(window_.comboIndex(L"war_input_11"), 0, 6);
     record.ai = aiValues[strategy];
-    if (strategy == 3 || strategy == 5)
-      record.targetSlot = uint8_t(window_.comboData(L"war_input_12", 0));
-    else if (strategy == 4 || strategy == 6)
+    if (strategy == 3 || strategy == 5) {
+      if (window_.comboIndex(L"war_input_12") >= 0)
+        record.targetSlot = uint8_t(window_.comboData(L"war_input_12", 0));
+    } else if (strategy == 4 || strategy == 6) {
       record.targetSlot = 0xff;
+    }
     if (window_.checked(L"war_kind_2") && window_.checked(L"war_input_46"))
       record.ai = 7;
   }
@@ -555,16 +759,11 @@ void Win32Business::saveBattle() {
   const wchar_t *expandedEdits[] = {L"war_input_40", L"war_input_44",
                                     L"war_input_41", L"war_input_45",
                                     L"war_input_42", L"war_input_43"};
-  const wchar_t *order[] = {L"war_input_40", L"war_input_41", L"war_input_42",
-                            L"war_input_43", L"war_input_44", L"war_input_45"};
-  const uint8_t *slots[] = {&record.expanded[0], &record.expanded[2],
-                            &record.expanded[4], &record.expanded[1],
-                            &record.expanded[3], &record.expanded[5]};
   for (size_t i = 0; i < 6; ++i) {
-    const HWND handle = window_.control(order[i]);
+    const HWND handle = window_.control(expandedEdits[i]);
     if (IsWindowEnabled(handle))
-      *const_cast<uint8_t *>(slots[i]) =
-          uint8_t(window_.number(order[i], 0xff, "战场扩展字段"));
+      record.expanded[i] =
+          uint8_t(window_.number(expandedEdits[i], 0xff, "战场扩展字段"));
   }
   auto state = BattleStateService(session, profile).read();
   state.turnLimit = uint8_t(window_.number(L"war_input_24", 0xff, "回合上限"));
@@ -575,14 +774,119 @@ void Win32Business::saveBattle() {
   if (!fullSave) {
     service.write(slot, record);
     refreshBattle(true);
-    window_.setStatus(L"当前保存状态仅写入 HP/MP");
+    window_.refreshAttachedWindow();
+    window_.setStatus(
+        L"当前非完整战场状态，仅保存 HP/MP；其余字段未写入");
     return;
   }
   service.writePage(slot, record, state);
-  if (oldDirection != record.direction)
-    RemoteServices(session, profile).changeDirection(record.direction,
-                                                     record.dataId);
-  window_.setStatus(L"战场记录已保存");
+  if (directionRequested) {
+    try {
+      RemoteServices(session, profile).changeDirection(record.direction,
+                                                       record.dataId);
+    } catch (const std::exception &error) {
+      // Python onTurn falls back to writing the direction byte when the
+      // verified turn-refresh entry is unavailable.  The data page is already
+      // committed, so do not report the whole save as failed.
+      BattleService(session, profile).writeDirection(slot, record.direction);
+      window_.setStatus(L"战场已保存；转向入口不可用，已仅写入方向字段：" +
+                        wide(error.what()));
+    }
+  }
+
+  // 记录本次意图，延迟复核：游戏可能在下一帧把 HP/状态写回。
+  battleVerifyPending_ = true;
+  battleVerifyPass_ = 1;
+  battleVerifySlot_ = slot;
+  battleVerifyRecord_ = record;
+  battleVerifyState_ = state;
+  applyGroupBuffs();
+  refreshBattle(true);
+  window_.refreshAttachedWindow();
+  window_.setStatus(L"战场记录已保存，正在复核…");
+  SetTimer(window_.handle(), 5, 800, nullptr);
+}
+
+void Win32Business::verifyBattleAfterSave() {
+  if (!battleVerifyPending_)
+    return;
+  if (battleVerifyPass_ == 1) {
+    // 第一次复核只等待，第二次才判定；游戏可能在 1-2 秒内回写。
+    battleVerifyPass_ = 2;
+    SetTimer(window_.handle(), 5, 1600, nullptr);
+    return;
+  }
+  battleVerifyPending_ = false;
+  battleVerifyPass_ = 0;
+  auto session = this->session();
+  if (!session)
+    return;
+  std::vector<std::wstring> reverted;
+  const auto note = [&](bool same, const wchar_t *label) {
+    if (!same)
+      reverted.push_back(label);
+  };
+  try {
+    BattleService service(session, profile());
+    const auto after = service.read(battleVerifySlot_);
+    note(after.dataId == battleVerifyRecord_.dataId, L"角色");
+    note(after.hp == battleVerifyRecord_.hp, L"HP");
+    note(after.mp == battleVerifyRecord_.mp, L"MP");
+    note(after.sp == battleVerifyRecord_.sp, L"SP");
+    note(after.health == battleVerifyRecord_.health, L"健康");
+    note(after.action == battleVerifyRecord_.action, L"行动");
+    note(after.ai == battleVerifyRecord_.ai, L"AI");
+    note(after.direction == battleVerifyRecord_.direction, L"方向");
+    const auto afterState = BattleStateService(session, profile()).read();
+    note(afterState.turnLimit == battleVerifyState_.turnLimit, L"回合上限");
+    note(afterState.currentTurn == battleVerifyState_.currentTurn, L"当前回合");
+    note(afterState.weather == battleVerifyState_.weather, L"天气");
+    note(afterState.nextScenario == battleVerifyState_.nextScenario, L"下一关");
+    // 复核阶段不再刷新页面，避免把用户在等待期间的新编辑覆盖掉。
+    window_.refreshAttachedWindow();
+  } catch (const std::exception &error) {
+    window_.setStatus(L"战场保存复核失败：" + wide(error.what()));
+    return;
+  }
+  std::wstring message = L"战场记录已保存并复核一致";
+  if (!reverted.empty()) {
+    message = L"已写入，但游戏回写：";
+    for (size_t i = 0; i < reverted.size(); ++i) {
+      if (i)
+        message += L"、";
+      message += reverted[i];
+    }
+  }
+  message += L"；永久属性请到人物页";
+  window_.setStatus(message);
+}
+
+void Win32Business::applyGroupBuffs() {
+  auto session = this->session();
+  if (!session)
+    return;
+  const auto profile = this->profile();
+  const int faction = std::clamp(window_.comboIndex(L"war_input_28"), 0, 2);
+  const auto ours = profile.limit("battle_ours", 20);
+  const auto friends = profile.limit("battle_friends", 40);
+  const auto enemies = profile.limit("battle_enemies", 190);
+  const uint32_t first =
+      faction == 0 ? 0 : (faction == 1 ? ours : ours + friends);
+  const uint32_t last =
+      faction == 0 ? ours
+                   : (faction == 1 ? ours + friends : ours + friends + enemies);
+  const wchar_t *combos[] = {L"war_input_29", L"war_input_30",
+                             L"war_input_31", L"war_input_32",
+                             L"war_input_33", L"war_input_34"};
+  BattleStateService service(session, profile);
+  const int all = window_.comboIndex(L"war_input_35");
+  for (size_t i = 0; i < 6; ++i) {
+    const int choice = all > 0 ? all : window_.comboIndex(combos[i]);
+    if (choice > 0)
+      service.applyGroupBuff(first, last, i, 2 * choice - 1);
+    window_.setComboIndex(combos[i], 0);
+  }
+  window_.setComboIndex(L"war_input_35", 0);
 }
 
 void Win32Business::reviveBattleUnit() {
@@ -590,35 +894,60 @@ void Win32Business::reviveBattleUnit() {
   const size_t slot = selectedSlot(window_, L"listview_war");
   if (!session || slot == SIZE_MAX)
     throw Error("未选择战场单位");
-  auto service = BattleService(session, profile());
+  auto profileValue = profile();
+  auto service = BattleService(session, profileValue);
   auto record = service.read(slot);
   if (record.dataId == 0xffff || record.hp || record.visibility != 3)
     throw Error("当前单位不可复活");
-  const auto direction =
-      uint32_t(window_.number(L"war_input_9", 0xff, "X坐标"));
-  const auto x = uint32_t(window_.number(L"war_input_9", 0xff, "X坐标"));
-  const auto y = uint32_t(window_.number(L"war_input_10", 0xff, "Y坐标"));
-  (void)direction;
-  record.hp = 1;
-  service.write(slot, record);
-  RemoteServices(session, profile()).revive(record.direction, x, y, record.dataId);
+  const int directionIndex = window_.comboIndex(L"war_input_16");
+  const uint8_t direction =
+      directionIndex == 0 ? record.direction : uint8_t(directionIndex - 1);
+  const auto x = uint32_t(window_.number(L"war_input_9", 0xff, "复活X坐标"));
+  const auto y = uint32_t(window_.number(L"war_input_10", 0xff, "复活Y坐标"));
+  if (direction > 3)
+    throw Error("复活方向必须在 0..3 范围内");
+  const auto beforeId = record.dataId;
+  // Python disables the button only while the remote call is in flight and
+  // restores its previous state in a finally block.
+  const bool wasEnabled = window_.enabled(L"war_life");
+  window_.setEnabled(L"war_life", false);
+  try {
+    RemoteServices(session, profileValue)
+        .revive(direction, x, y, record.dataId);
+    const auto after = BattleService(session, profileValue).read(slot);
+    if (after.dataId != beforeId)
+      throw Error("复活后 Data ID 发生变化");
+    if (after.hp == 0 && after.visibility == 3)
+      throw Error("远程调用完成但槽位仍为死亡状态");
+    refreshBattle(true);
+  } catch (...) {
+    window_.setEnabled(L"war_life", wasEnabled);
+    throw;
+  }
+  window_.setEnabled(L"war_life", wasEnabled);
   window_.setStatus(L"战场单位已复活");
-  refreshBattle(true);
 }
 
 void Win32Business::killBattleArea() {
   auto session = this->session();
   if (!session)
     throw Error("尚未附加游戏");
-  const auto x1 = window_.number(L"war_input_41", 0xff, "区域X1");
-  const auto y1 = window_.number(L"war_input_42", 0xff, "区域Y1");
-  const auto x2 = window_.number(L"war_input_43", 0xff, "区域X2");
-  const auto y2 = window_.number(L"war_input_44", 0xff, "区域Y2");
-  BattleService service(session, profile());
+  const auto x1 = window_.number(L"war_input_47", 0xff, "区域X1");
+  const auto y1 = window_.number(L"war_input_48", 0xff, "区域Y1");
+  const auto x2 = window_.number(L"war_input_49", 0xff, "区域X2");
+  const auto y2 = window_.number(L"war_input_50", 0xff, "区域Y2");
+  if (x1 > x2 || y1 > y2)
+    throw Error("区域坐标必须从小到大");
+  auto profileValue = profile();
+  const auto first = profileValue.limit("battle_ours", 20) +
+                     profileValue.limit("battle_friends", 40);
+  const auto last = first + profileValue.limit("battle_enemies", 190);
+  BattleService service(session, profileValue);
   std::vector<std::pair<size_t, BattleRecord>> rows;
-  for (size_t slot = 0; slot < kBattleCount; ++slot) {
+  for (size_t slot = first; slot < last && slot < kBattleCount; ++slot) {
     auto record = service.read(slot);
-    if (record.dataId == 0xffff || record.visibility < 2)
+    if (record.dataId == 0xffff || record.visibility < 2 ||
+        record.faction < 2)
       continue;
     if (record.x >= x1 && record.x <= x2 && record.y >= y1 && record.y <= y2) {
       record.hp = 0;
@@ -655,10 +984,22 @@ void Win32Business::addBattleLock() {
   const size_t slot = selectedSlot(window_, L"listview_war");
   if (!session || slot == SIZE_MAX)
     throw Error("未选择战场单位");
-  const auto record = BattleService(session, profile()).read(slot);
+  if (std::any_of(locked_.begin(), locked_.end(),
+                  [slot](const LockedBattleUnit &item) {
+                    return item.slot == slot;
+                  }))
+    return;
+  auto profileValue = profile();
+  const auto record = BattleService(session, profileValue).read(slot);
+  if (record.dataId == 0xffff)
+    throw Error("当前槽位为空，不能锁定");
+  locked_.push_back({slot, record.dataId, record.hp, record.mp});
   const int row = window_.addList(
       L"listview_war_2",
-      std::to_wstring(slot) + L"：" + std::to_wstring(record.dataId), slot);
+      L"槽" + std::to_wstring(slot) + L" " + personName(record.dataId) +
+          L" HP=" + std::to_wstring(record.hp) + L" MP=" +
+          std::to_wstring(record.mp),
+      slot);
   if (row >= 0)
     window_.setListData(L"listview_war_2", row, slot);
   SetTimer(window_.handle(), 3, 1000, nullptr);
@@ -669,43 +1010,115 @@ void Win32Business::removeBattleLock() {
   const int row = window_.listSelection(L"listview_war_2");
   if (row < 0)
     return;
+  const size_t slot = size_t(window_.listData(L"listview_war_2", row));
+  locked_.erase(std::remove_if(locked_.begin(), locked_.end(),
+                               [slot](const LockedBattleUnit &item) {
+                                 return item.slot == slot;
+                               }),
+                locked_.end());
   SendMessageW(window_.control(L"listview_war_2"), LB_DELETESTRING, WPARAM(row), 0);
-  if (window_.listCount(L"listview_war_2") == 0)
-    KillTimer(window_.handle(), 3);
   window_.setStatus(L"已移除锁定");
 }
 
 void Win32Business::runBattleLocks() {
   auto session = this->session();
-  if (!session)
+  if (!session || !session->alive()) {
     return;
-  auto service = BattleService(session, profile());
-  const int count = window_.listCount(L"listview_war_2");
-  for (int row = 0; row < count; ++row) {
-    const size_t slot = size_t(window_.listData(L"listview_war_2", row));
-    if (slot >= kBattleCount)
-      continue;
-    auto record = service.read(slot);
-    record.hp = uint32_t(window_.number(L"war_input_2", UINT32_MAX, "HP"));
-    record.mp = uint32_t(window_.number(L"war_input_3", UINT32_MAX, "MP"));
-    service.write(slot, record);
   }
+  auto profileValue = profile();
+  const auto base = profileValue.address("battle_units", 0x004A7B20);
+  const auto stride =
+      profileValue.limit("battle_stride", profileValue.is66() ? 0x30 : 0x24);
+  std::vector<CompareWriteEntry> entries;
+  for (auto it = locked_.begin(); it != locked_.end();) {
+    const auto record = BattleService(session, profileValue).read(it->slot);
+    if (record.dataId != it->dataId) {
+      it = locked_.erase(it);
+      continue;
+    }
+    const auto address =
+        checkedAddress(base, uint64_t(it->slot) * stride, stride);
+    auto original = session->read(address, stride);
+    auto replacement = original;
+    putNumber(replacement, 0x10, 4, it->hp);
+    putNumber(replacement, 0x14, 4, it->mp);
+    if (replacement != original)
+      entries.push_back({address, std::move(original), std::move(replacement),
+                         false, false});
+    ++it;
+  }
+  if (!entries.empty())
+    session->guardedCompareExchangeTransaction(entries);
+  for (int row = window_.listCount(L"listview_war_2") - 1; row >= 0; --row) {
+    const size_t slot = size_t(window_.listData(L"listview_war_2", row));
+    if (std::none_of(locked_.begin(), locked_.end(),
+                     [slot](const LockedBattleUnit &item) {
+                       return item.slot == slot;
+                     }))
+      SendMessageW(window_.control(L"listview_war_2"), LB_DELETESTRING,
+                   WPARAM(row), 0);
+  }
+  if (locked_.empty())
+    return;
 }
 
 void Win32Business::runAutoRevive() {
   auto session = this->session();
-  if (!session)
+  if (!session || !session->alive()) {
+    KillTimer(window_.handle(), 4);
+    window_.setChecked(L"checkBox_9", false);
     return;
-  auto service = BattleService(session, profile());
-  for (size_t slot = 0; slot < kBattleCount; ++slot) {
-    auto record = service.read(slot);
-    if (record.dataId == 0xffff || record.hp || record.visibility != 3)
-      continue;
-    record.hp = 1;
-    service.write(slot, record);
-    RemoteServices(session, profile()).revive(record.direction, record.x,
-                                             record.y, record.dataId);
   }
+  auto profileValue = profile();
+  BattleService battle(session, profileValue);
+  const auto now = std::chrono::steady_clock::now();
+  for (auto it = autoReviveAttempts_.begin();
+       it != autoReviveAttempts_.end();) {
+    if (now - it->second > std::chrono::seconds(2))
+      it = autoReviveAttempts_.erase(it);
+    else
+      ++it;
+  }
+  const auto ours = profileValue.limit("battle_ours", 20);
+  for (uint32_t slot = 0; slot < ours && slot < kBattleCount; ++slot) {
+    const auto record = battle.read(slot);
+    for (auto it = autoReviveAttempts_.begin();
+         it != autoReviveAttempts_.end();) {
+      if (it->first.first == slot && it->first.second != record.dataId)
+        it = autoReviveAttempts_.erase(it);
+      else
+        ++it;
+    }
+    const auto key = std::make_pair(size_t(slot), record.dataId);
+    if (record.dataId == 0xffff || record.hp != 0 || record.visibility != 3) {
+      autoReviveAttempts_.erase(key);
+      continue;
+    }
+    if (autoReviveAttempts_.find(key) != autoReviveAttempts_.end())
+      continue;
+    autoReviveAttempts_[key] = now;
+    RemoteServices(session, profileValue)
+        .revive(record.direction, record.x, record.y, record.dataId);
+    const auto after = battle.read(slot);
+    if (after.dataId != record.dataId)
+      throw Error("自动复活后 Data ID 发生变化");
+    if (after.hp == 0 && after.visibility == 3)
+      throw Error("自动复活调用完成但槽位仍为死亡状态");
+    window_.setStatus(L"自动复活成功：槽位 " + std::to_wstring(slot) +
+                      L" Data ID=" + std::to_wstring(record.dataId));
+  }
+}
+
+void Win32Business::resetRuntimeState() {
+  locked_.clear();
+  autoReviveAttempts_.clear();
+  jobNameCache_.clear();
+  jobNamesLoaded_ = false;
+  fatalRaw_.fill(0xffff);
+  fatalShown_.fill(0xffff);
+  fatalLoaded_ = false;
+  battleVerifyPending_ = false;
+  battleVerifyPass_ = 0;
 }
 
 
@@ -713,8 +1126,11 @@ void Win32Business::refreshWarehouse() {
   auto session = this->session();
   if (!session)
     return;
-  WarehouseService service(session, profile());
-  const auto itemCount = profile().limit("item_count", 255);
+  auto profileValue = profile();
+  WarehouseService service(session, profileValue);
+  const auto itemCount = profileValue.limit("item_count", 255);
+  const int oldWarehouse = window_.listSelection(L"listview_item");
+  const int oldConsumable = window_.listSelection(L"listview_item_2");
   const auto records = service.readRecords(200);
   window_.clearControl(L"listview_item");
   for (size_t slot = 0; slot < records.size(); ++slot) {
@@ -724,21 +1140,49 @@ void Win32Business::refreshWarehouse() {
                                      nativeItemName(record.item)),
                     slot);
   }
-  if (window_.listCount(L"listview_item") > 0 &&
-      window_.listSelection(L"listview_item") < 0)
-    SendMessageW(window_.control(L"listview_item"), LB_SETCURSEL, 0, 0);
+  if (window_.listCount(L"listview_item") > 0)
+    SendMessageW(window_.control(L"listview_item"), LB_SETCURSEL,
+                 WPARAM(std::clamp(oldWarehouse, 0,
+                                   window_.listCount(L"listview_item") - 1)),
+                 0);
   window_.clearControl(L"listview_item_2");
   for (size_t i = 0; i < service.consumableCount(); ++i) {
     const auto id = service.consumableItemId(i);
     window_.addList(L"listview_item_2",
-                    std::to_wstring(id) + L"：" + nativeItemName(id), i);
+                    std::to_wstring(id) + L"：" + consumableName(id), i);
   }
-  window_.setText(L"item_input_4",
-                  uint64_t(service.readConsumable(
-                      size_t(std::max(0, window_.listSelection(L"listview_item_2"))))));
-  window_.setText(L"item_input_5", session->u(profile().address("money", 0x004B077C), 4));
-  window_.setText(L"item_input_6", session->u(profile().address("alignment", 0x004B0782), 1));
-  window_.setText(L"item_input_7", session->u(profile().address("merit_pool", 0x00505F40), 4));
+  if (service.consumableCount() == 0)
+    window_.setText(L"item_input_4", L"");
+  if (window_.listCount(L"listview_item_2") > 0)
+    SendMessageW(window_.control(L"listview_item_2"), LB_SETCURSEL,
+                 WPARAM(std::clamp(oldConsumable, 0,
+                                   window_.listCount(L"listview_item_2") - 1)),
+                 0);
+  refreshWarehouseDetails();
+}
+
+void Win32Business::refreshWarehouseDetails() {
+  loadWarehouseRecord();
+  loadConsumable();
+  loadWarehouseGlobals();
+}
+
+void Win32Business::loadWarehouseGlobals() {
+  auto session = this->session();
+  if (!session)
+    return;
+  const auto profileValue = profile();
+  try {
+    window_.setText(L"item_input_5",
+                    session->u(profileValue.address("money", 0x004B077C), 4));
+    window_.setText(
+        L"item_input_6",
+        session->u(profileValue.address("alignment", 0x004B0782), 1));
+    window_.setText(
+        L"item_input_7",
+        session->u(profileValue.address("merit_pool", 0x00505F40), 4));
+  } catch (...) {
+  }
 }
 
 void Win32Business::loadWarehouseRecord() {
@@ -747,7 +1191,8 @@ void Win32Business::loadWarehouseRecord() {
   if (!session || row < 0)
     return;
   const size_t slot = size_t(window_.listData(L"listview_item", row));
-  const auto record = WarehouseService(session, profile()).readRecord(slot);
+  auto profileValue = profile();
+  const auto record = WarehouseService(session, profileValue).readRecord(slot);
   window_.selectComboData(L"item_input_1", record.item);
   window_.setText(L"item_input_2", record.level);
   window_.setText(L"item_input_3", record.experience);
@@ -765,29 +1210,64 @@ void Win32Business::loadConsumable() {
 
 void Win32Business::saveWarehouse() {
   auto session = this->session();
+  if (!session)
+    throw Error("尚未附加游戏");
   const int row = window_.listSelection(L"listview_item");
-  if (!session || row < 0)
-    throw Error("未选择仓库槽位");
-  const size_t slot = size_t(window_.listData(L"listview_item", row));
+  auto profileValue = profile();
+  const auto itemCount =
+      std::min<uint32_t>(profileValue.limit("item_count", 255), 255);
+  const auto equipmentCount = std::min<uint32_t>(
+      profileValue.limit("equipment_count", itemCount), 255);
   WarehousePageEdit edit;
-  edit.index = slot;
-  edit.writeRecord = true;
-  edit.record.item = uint8_t(window_.comboData(L"item_input_1", 0xff));
-  edit.record.level = uint8_t(window_.number(L"item_input_2", 9, "装备等级"));
-  edit.record.experience =
-      uint8_t(window_.number(L"item_input_3", 255, "装备经验"));
+  WarehouseService service(session, profileValue);
+  if (row >= 0) {
+    const size_t slot = size_t(window_.listData(L"listview_item", row));
+    const auto current = service.readRecord(slot);
+    edit.index = slot;
+    edit.record.item = uint8_t(window_.comboData(L"item_input_1", 0xff));
+    if (window_.comboIndex(L"item_input_1") < 0) {
+      // 非常规编号不在下拉中：保持原记录，不静默改成 0 号道具。
+      edit.record = current;
+    } else if (edit.record.item == 0xff) {
+      // 与 Python 一致：选“空”时只清空物品编号，保留原等级/经验；
+      // 原槽位已是无效编号时不改写。
+      if (current.item >= itemCount)
+        edit.record.item = current.item;
+      edit.record.level = current.level;
+      edit.record.experience = current.experience;
+    } else if (edit.record.item < equipmentCount) {
+      edit.record.level =
+          uint8_t(window_.number(L"item_input_2", 255, "装备等级"));
+      edit.record.experience =
+          uint8_t(window_.number(L"item_input_3", 255, "装备经验"));
+    } else if (edit.record.item == current.item) {
+      // 允许原样保存已存在的非常规编号，但不允许新写入消耗品。
+      edit.record.level = current.level;
+      edit.record.experience = current.experience;
+    } else {
+      throw Error("消耗品不能放入装备仓库");
+    }
+    edit.writeRecord = edit.record.item != current.item ||
+                       edit.record.level != current.level ||
+                       edit.record.experience != current.experience;
+  }
   const int consumable = window_.listSelection(L"listview_item_2");
   if (consumable >= 0) {
-    edit.writeConsumable = true;
-    edit.consumableIndex = size_t(window_.listData(L"listview_item_2", consumable));
-    edit.consumableValue =
+    const size_t index =
+        size_t(window_.listData(L"listview_item_2", consumable));
+    const auto value =
         uint8_t(window_.number(L"item_input_4", 0xff, "道具数量"));
+    if (service.readConsumable(index) != value) {
+      edit.writeConsumable = true;
+      edit.consumableIndex = index;
+      edit.consumableValue = value;
+    }
   }
   edit.writeGlobals = true;
   edit.money = uint32_t(window_.number(L"item_input_5", UINT32_MAX, "金钱"));
   edit.alignment = uint8_t(window_.number(L"item_input_6", 255, "忠奸度"));
   edit.meritPool = uint32_t(window_.number(L"item_input_7", UINT32_MAX, "功勋池"));
-  WarehouseService(session, profile()).writePage(edit);
+  service.writePage(edit);
   refreshWarehouse();
   window_.setStatus(L"仓库已保存");
 }
@@ -797,15 +1277,26 @@ void Win32Business::warehouseBulk(int action) {
   if (!session)
     throw Error("尚未附加游戏");
   WarehouseService service(session, profile());
-  if (action == 1 || action == 2) {
-    const auto level = uint8_t(window_.number(L"item_input_2", 9, "装备等级"));
+  if (action == 1) {
+    const auto level = uint8_t(std::min<uint64_t>(
+        window_.number(L"item_input_2", 255, "宝物等级"), 9));
     const auto experience =
-        uint8_t(window_.number(L"item_input_3", 255, "装备经验"));
-    service.addAllTreasures(level, experience);
-    window_.setStatus(action == 1 ? L"已放入全部宝物" : L"已放入全部道具");
+        uint8_t(window_.number(L"item_input_3", 255, "宝物经验"));
+    const auto count = service.addAllTreasures(level, experience);
+    window_.setStatus(
+        count ? std::wstring(L"已写入 ") + std::to_wstring(count) + L" 件宝物"
+              : std::wstring(L"仓库没有空位，未放入宝物"));
+  } else if (action == 2) {
+    if (service.consumableCount() == 0)
+      throw Error("当前画像没有可用的消耗品映射");
+    service.setAllConsumables(0xff);
+    window_.setStatus(L"所有道具数量已设为 255");
   } else {
+    if (service.consumableCount() == 0)
+      throw Error("清空仓库需要可用的消耗品映射");
     service.clearWarehouse();
-    window_.setStatus(L"仓库已清空");
+    service.clearConsumables();
+    window_.setStatus(L"仓库和道具已清空");
   }
   refreshWarehouse();
 }
@@ -814,20 +1305,15 @@ void Win32Business::updateEffectLayout() {
   const bool extended = session() &&
                         profile().limit("effect_stride", 8) >= 16;
   const wchar_t *extendedOnly[] = {
-      L"power_input_1_5", L"power_input_1_6", L"power_input_1_7",
-      L"power_input_1_8", L"power_input_1_10", L"power_input_1_12",
-      L"power_label_1_4", L"power_label_1_5", L"power_label_1_6",
-      L"power_label_1_7", L"power_label_1_8", L"power_label_1_9"};
+      L"power_label_1_2", L"power_label_1_3", L"power_label_1_4",
+      L"power_label_1_5", L"power_label_1_6", L"power_input_1_6",
+      L"power_input_1_7", L"power_input_1_8", L"power_input_1_9",
+      L"power_input_1_10", L"power_input_1_11", L"power_input_1_12"};
   for (const wchar_t *name : extendedOnly)
     window_.setVisible(name, extended);
   if (extended) {
     window_.setRect(L"power_1", 185, 15, 136, 20);
     window_.setText(L"power_1", L"天赋·角色1 / 值");
-  } else {
-    window_.setRect(L"power_1", 185, 15, 31, 20);
-    window_.setText(L"power_1", L"天赋");
-  }
-  if (extended) {
     window_.setRect(L"power_input_1_1", 185, 40, 96, 25);
     window_.setRect(L"power_input_1_2", 355, 40, 96, 25);
     window_.setRect(L"power_input_1_3", 525, 40, 96, 25);
@@ -841,11 +1327,13 @@ void Win32Business::updateEffectLayout() {
     window_.setRect(L"power_input_1_10", 455, 80, 36, 25);
     window_.setRect(L"power_input_1_12", 625, 80, 36, 25);
   } else {
+    window_.setRect(L"power_1", 185, 15, 31, 20);
+    window_.setText(L"power_1", L"天赋");
     window_.setRect(L"power_input_1_1", 185, 40, 136, 25);
     window_.setRect(L"power_input_1_2", 355, 40, 136, 25);
     window_.setRect(L"power_input_1_3", 525, 40, 136, 25);
     window_.setRect(L"power_input_1_4", 185, 80, 136, 25);
-    window_.setRect(L"power_input_1_9", 355, 80, 136, 25);
+    window_.setRect(L"power_input_1_5", 355, 80, 136, 25);
   }
 }
 
@@ -853,15 +1341,36 @@ void Win32Business::refreshEffects() {
   auto session = this->session();
   if (!session)
     return;
-  const auto count = profile().limit("effect_count", 80);
+  auto profileValue = profile();
+  const auto effectCount = profileValue.limit("effect_count", 80);
+  const auto count = std::min<uint32_t>(
+      profileValue.limit("effect_record_count", effectCount), effectCount);
+  const auto names = profileValue.address("effect_names", 0);
+  const auto nameStride = profileValue.limit("effect_name_stride", 16);
+  const auto nameSize = profileValue.limit("effect_name_size", 15);
   const int previous = window_.listSelection(L"listview_item_3");
   window_.clearControl(L"listview_item_3");
-  for (uint32_t id = 0; id < count; ++id)
-    window_.addList(L"listview_item_3", std::to_wstring(id) + L"：天赋" +
-                                            std::to_wstring(id), id);
+  for (uint32_t id = 0; id < count; ++id) {
+    std::wstring name;
+    if (names) {
+      try {
+        name = gameText(
+            session,
+            checkedAddress(names, uint64_t(id) * nameStride, nameSize),
+            nameSize);
+      } catch (...) {
+      }
+    }
+    if (name.empty() || name == L"非法字符")
+      name = L"特效" + std::to_wstring(id);
+    window_.addList(L"listview_item_3",
+                    std::to_wstring(id) + L"：" + name, id);
+  }
   if (window_.listCount(L"listview_item_3") > 0)
     SendMessageW(window_.control(L"listview_item_3"), LB_SETCURSEL,
-                 WPARAM(std::min(previous, window_.listCount(L"listview_item_3") - 1)), 0);
+                 WPARAM(std::clamp(previous, 0,
+                                   window_.listCount(L"listview_item_3") - 1)),
+                 0);
   updateEffectLayout();
   loadEffect();
 }
@@ -893,6 +1402,32 @@ void Win32Business::loadEffect() {
     window_.selectComboData(L"power_input_1_4", record.jobs[0]);
     window_.setText(L"power_input_1_5", record.jobValues[0]);
   }
+  auto profileValue = profile();
+  const auto personCount = profileValue.limit("person_count", 1024);
+  const auto exclusive = ExclusiveEffectService(session, profileValue).read(id);
+  const wchar_t *persons[] = {L"power_input_2_1", L"power_input_2_4"};
+  const wchar_t *personItems[] = {L"power_input_2_2", L"power_input_2_5"};
+  const wchar_t *personValues[] = {L"power_input_2_3", L"power_input_2_6"};
+  for (size_t i = 0; i < 2; ++i) {
+    window_.selectComboData(persons[i], exclusive.personValues[i]
+                                             ? exclusive.persons[i]
+                                             : personCount);
+    window_.selectComboData(personItems[i], exclusive.personValues[i]
+                                                ? exclusive.personItems[i]
+                                                : 0xff);
+    window_.setText(personValues[i], exclusive.personValues[i]);
+  }
+  const wchar_t *setItems[2][3] = {
+      {L"power_input_3_1", L"power_input_3_2", L"power_input_3_3"},
+      {L"power_input_3_5", L"power_input_3_6", L"power_input_3_7"}};
+  const wchar_t *setValues[] = {L"power_input_3_4", L"power_input_3_8"};
+  for (size_t i = 0; i < 2; ++i) {
+    for (size_t j = 0; j < 3; ++j)
+      window_.selectComboData(
+          setItems[i][j],
+          exclusive.setValues[i] ? exclusive.setItems[i][j] : 0xff);
+    window_.setText(setValues[i], exclusive.setValues[i]);
+  }
 }
 
 void Win32Business::saveEffect() {
@@ -901,38 +1436,93 @@ void Win32Business::saveEffect() {
   if (!session || row < 0)
     throw Error("未选择天赋记录");
   const auto id = size_t(window_.listData(L"listview_item_3", row));
-  EffectRecord record{};
-  if (profile().limit("effect_stride", 8) >= 16) {
+  auto profileValue = profile();
+  const bool extended = profileValue.limit("effect_stride", 8) >= 16;
+  // 以内存原值为底稿：未命中的组合框保持原编号，避免静默写成 0/255。
+  EffectRecord record = EffectService(session, profileValue).read(id);
+  const auto comboOrKeep16 = [&](const wchar_t *name, uint16_t current) {
+    return window_.comboIndex(name) < 0
+               ? current
+               : uint16_t(window_.comboData(name, current));
+  };
+  const auto comboOrKeep8 = [&](const wchar_t *name, uint8_t current) {
+    return window_.comboIndex(name) < 0
+               ? current
+               : uint8_t(window_.comboData(name, current));
+  };
+  if (extended) {
     const wchar_t *characters[] = {L"power_input_1_1", L"power_input_1_2",
                                    L"power_input_1_3", L"power_input_1_4"};
     const wchar_t *values[] = {L"power_input_1_5", L"power_input_1_6",
                                L"power_input_1_7", L"power_input_1_8"};
     for (size_t i = 0; i < 4; ++i) {
-      record.characters[i] = uint16_t(window_.comboData(characters[i], 0xff));
+      record.characters[i] = comboOrKeep16(characters[i], record.characters[i]);
       record.characterValues[i] =
           uint8_t(window_.number(values[i], 0xff, "天赋值"));
     }
-    record.jobs[0] = uint8_t(window_.comboData(L"power_input_1_9", 0xff));
-    record.jobs[1] = uint8_t(window_.comboData(L"power_input_1_11", 0xff));
+    record.jobs[0] = comboOrKeep8(L"power_input_1_9", record.jobs[0]);
+    record.jobs[1] = comboOrKeep8(L"power_input_1_11", record.jobs[1]);
     record.jobValues[0] =
         uint8_t(window_.number(L"power_input_1_10", 0xff, "兵种天赋值"));
     record.jobValues[1] =
         uint8_t(window_.number(L"power_input_1_12", 0xff, "兵种天赋值"));
   } else {
-    record.characters[0] = uint16_t(window_.comboData(L"power_input_1_1", 0xff));
-    record.characters[1] = uint16_t(window_.comboData(L"power_input_1_2", 0xff));
-    record.characters[2] = uint16_t(window_.comboData(L"power_input_1_3", 0xff));
-    record.jobs[0] = uint8_t(window_.comboData(L"power_input_1_4", 0xff));
+    record.characters[0] =
+        comboOrKeep16(L"power_input_1_1", record.characters[0]);
+    record.characters[1] =
+        comboOrKeep16(L"power_input_1_2", record.characters[1]);
+    record.characters[2] =
+        comboOrKeep16(L"power_input_1_3", record.characters[2]);
+    record.jobs[0] = comboOrKeep8(L"power_input_1_4", record.jobs[0]);
     record.jobValues[0] =
         uint8_t(window_.number(L"power_input_1_5", 0xff, "天赋值"));
   }
-  EffectService(session, profile()).write(id, record);
+  ExclusiveEffectRecord exclusive =
+      ExclusiveEffectService(session, profileValue).read(id);
+  const wchar_t *persons[] = {L"power_input_2_1", L"power_input_2_4"};
+  const wchar_t *personItems[] = {L"power_input_2_2", L"power_input_2_5"};
+  const wchar_t *personValues[] = {L"power_input_2_3", L"power_input_2_6"};
+  for (size_t i = 0; i < 2; ++i) {
+    exclusive.personValues[i] =
+        uint8_t(window_.number(personValues[i], 0xff, "专属特效值"));
+    if (!exclusive.personValues[i]) {
+      exclusive.persons[i] = 0;
+      exclusive.personItems[i] = 0;
+    } else {
+      exclusive.persons[i] =
+          comboOrKeep16(persons[i], exclusive.persons[i]);
+      exclusive.personItems[i] =
+          comboOrKeep8(personItems[i], exclusive.personItems[i]);
+    }
+  }
+  const wchar_t *setItems[2][3] = {
+      {L"power_input_3_1", L"power_input_3_2", L"power_input_3_3"},
+      {L"power_input_3_5", L"power_input_3_6", L"power_input_3_7"}};
+  const wchar_t *setValues[] = {L"power_input_3_4", L"power_input_3_8"};
+  for (size_t i = 0; i < 2; ++i) {
+    exclusive.setValues[i] =
+        uint8_t(window_.number(setValues[i], 0xff, "套装特效值"));
+    if (!exclusive.setValues[i]) {
+      exclusive.setItems[i].fill(0);
+    } else {
+      for (size_t j = 0; j < 3; ++j)
+        exclusive.setItems[i][j] =
+            comboOrKeep8(setItems[i][j], exclusive.setItems[i][j]);
+    }
+  }
+  // Python commits the effect row and the exclusive/set row in one guarded
+  // transaction so a failure cannot leave half of the page written.
+  std::vector<CompareWriteEntry> entries;
+  entries.push_back(EffectService(session, profileValue).entry(id, record));
+  entries.push_back(
+      ExclusiveEffectService(session, profileValue).entry(id, exclusive));
+  session->guardedCompareExchangeTransaction(entries);
   loadEffect();
-  window_.setStatus(L"天赋记录已保存");
+  window_.setStatus(L"天赋、专属和套装已保存");
 }
 
 
-void Win32Business::refreshVariables() {
+void Win32Business::refreshVariables(int kindFilter) {
   auto session = this->session();
   if (!session)
     return;
@@ -941,6 +1531,8 @@ void Win32Business::refreshVariables() {
                             L"listview_var_3"};
   const wchar_t *starts[] = {L"var_input_1", L"var_input_2", L"var_input_3"};
   for (int kind = 0; kind < 3; ++kind) {
+    if (kindFilter >= 0 && kind != kindFilter)
+      continue;
     const auto kindValue = VariableKind(kind);
     const auto maximum = service.browseCount(kindValue);
     const auto start = size_t(window_.number(
@@ -948,6 +1540,11 @@ void Win32Business::refreshVariables() {
     const auto cells = service.readPage(
         kindValue, start, std::min<size_t>(100, maximum - start));
     window_.clearControl(lists[kind]);
+    const auto profileValue = profile();
+    const auto layout = kind == 0
+                            ? profileValue.boolVariables
+                            : (kind == 1 ? profileValue.intVariables
+                                         : profileValue.ptrVariables);
     for (const auto &cell : cells) {
       std::wstring value;
       if (kind == 0)
@@ -956,15 +1553,22 @@ void Win32Business::refreshVariables() {
         value = std::to_wstring(int32_t(cell.value));
       else
         value = std::to_wstring(cell.value);
-      window_.addRow(lists[kind],
-                     {std::to_wstring(cell.index), value,
-                      hexAddress(cell.address)},
+      std::wstring address = hex6(cell.address);
+      if (kind == 0 && layout.storage == VariableStorage::Bitset) {
+        try {
+          const auto actual = session->actual(cell.address);
+          const auto bit = layout.msb0 ? 7 - (cell.index % 8) : cell.index % 8;
+          address = hex6(actual) + L"." + std::to_wstring(bit);
+        } catch (...) {
+        }
+      }
+      window_.addRow(lists[kind], {std::to_wstring(cell.index), value, address},
                      cell.index);
     }
     if (!cells.empty()) {
       const HWND list = window_.control(lists[kind]);
-      SendMessageW(list, LVM_SETITEMSTATE, 0,
-                   reinterpret_cast<LPARAM>(nullptr));
+      ListView_SetItemState(list, 0, LVIS_SELECTED | LVIS_FOCUSED,
+                            LVIS_SELECTED | LVIS_FOCUSED);
     }
   }
 }
@@ -979,29 +1583,47 @@ void Win32Business::saveVariable(int kind) {
   if (row < 0)
     throw Error("未选择变量");
   const size_t index = size_t(window_.listData(lists[kind], row));
-  const std::wstring text = window_.tableCellText(lists[kind], row, 1);
+  std::wstring text = window_.tableCellText(lists[kind], row, 1);
+  const auto begin = text.find_first_not_of(L" \t\r\n");
+  const auto end = text.find_last_not_of(L" \t\r\n");
+  text = begin == std::wstring::npos ? L"" : text.substr(begin, end - begin + 1);
   VariableService service(session, profile());
   if (kind == 0) {
-    const std::wstring lowered = text;
-    service.writeBool(index, lowered == L"True" || lowered == L"true" ||
-                                 lowered == L"T" || lowered == L"t" ||
-                                 lowered == L"1");
+    std::wstring lowered = text;
+    for (auto &ch : lowered)
+      ch = wchar_t(towlower(ch));
+    if (lowered != L"true" && lowered != L"1" && lowered != L"false" &&
+        lowered != L"0")
+      throw Error("布尔值仅接受 True/False/1/0");
+    service.writeBool(index, lowered == L"true" || lowered == L"1");
   } else if (kind == 1) {
-    int32_t value = 0;
+    if (text.empty())
+      throw Error("整数变量不能为空");
+    size_t used = 0;
+    int64_t parsed = 0;
     try {
-      value = int32_t(std::stoll(text, nullptr, 10));
+      parsed = std::stoll(text, &used, 0);
     } catch (...) {
-      value = 0;
+      throw Error("整数变量数值无效");
     }
-    service.writeInt(index, value);
+    if (used != text.size())
+      throw Error("整数变量数值无效");
+    if (parsed < INT32_MIN || parsed > INT32_MAX)
+      throw Error("整数变量数值越界");
+    service.writeInt(index, int32_t(parsed));
   } else {
-    uint32_t value = 0;
+    if (text.empty())
+      throw Error("指针变量不能为空");
+    size_t used = 0;
+    uint64_t parsed = 0;
     try {
-      value = uint32_t(std::stoull(text, nullptr, 10));
+      parsed = std::stoull(text, &used, 0);
     } catch (...) {
-      value = 0;
+      throw Error("指针变量数值无效");
     }
-    service.writePointer(index, value);
+    if (used != text.size() || parsed > UINT32_MAX)
+      throw Error("指针变量数值越界");
+    service.writePointer(index, uint32_t(parsed));
   }
   refreshVariables();
   window_.setStatus(L"变量已保存");
@@ -1014,12 +1636,23 @@ void Win32Business::saveBooleanPage() {
   VariableService service(session, profile());
   const HWND list = window_.control(L"listview_var_1");
   const int count = int(SendMessageW(list, LVM_GETITEMCOUNT, 0, 0));
+  const auto writable = service.writableCount(VariableKind::Boolean);
   std::vector<std::pair<size_t, bool>> changes;
   for (int row = 0; row < count; ++row) {
     const std::wstring value = window_.tableCellText(L"listview_var_1", row, 1);
     const bool on = value == L"True" || value == L"true" || value == L"1";
     const size_t index = size_t(window_.listData(L"listview_var_1", row));
-    if (service.readBool(index) != on)
+    const bool current = service.readBool(index);
+    if (index >= writable) {
+      // Read-only tail rows (6.6 1536..2047) may share a page with editable
+      // rows; unchanged rows are skipped, edited rows are rejected.
+      if (current != on)
+        throw Error("布尔编号 " + std::to_string(index) +
+                    " 只读：仅允许保存 0.." +
+                    std::to_string(writable ? writable - 1 : 0));
+      continue;
+    }
+    if (current != on)
       changes.emplace_back(index, on);
   }
   service.writeBools(changes);
@@ -1101,10 +1734,17 @@ void Win32Business::showBooleanMenu(HWND source, POINT point) {
   AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
   AppendMenuW(menu, MF_STRING, kMenuExport, L"全量导出…");
   AppendMenuW(menu, MF_STRING, kMenuImport, L"全量导入并保存…");
+  HWND owner = GetAncestor(source, GA_ROOT);
+  if (!owner)
+    owner = source;
+  if (owner)
+    SetForegroundWindow(owner);
   const int command = int(TrackPopupMenu(
       menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, point.x, point.y, 0,
-      source, nullptr));
+      owner, nullptr));
   DestroyMenu(menu);
+  if (owner)
+    PostMessageW(owner, WM_NULL, 0, 0);
   if (command == kMenuSaveRow)
     saveVariable(0);
   else if (command == kMenuSavePage)
@@ -1119,15 +1759,46 @@ void Win32Business::refreshFatal() {
   auto session = this->session();
   if (!session)
     return;
-  const auto count = profile().limit("fatal_count", 80);
+  auto profileValue = profile();
+  const auto count = profileValue.limit("fatal_count", 80);
+  const auto names = profileValue.address("fatal_names", 0);
+  Bytes dataFile;
+  if (profileValue.version == EngineVersion::V66) {
+    try {
+      const auto path = parentPath(session->imagePath) + L"\\Data.e5";
+      dataFile = readFile(path);
+      constexpr size_t offset = 59540;
+      if (dataFile.size() < offset + size_t(count) * 16)
+        dataFile.clear();
+    } catch (...) {
+      dataFile.clear();
+    }
+  }
   const int previous = window_.listSelection(L"listview_mk");
   window_.clearControl(L"listview_mk");
-  for (uint32_t id = 0; id < count; ++id)
+  const size_t nameWidth = profileValue.version == EngineVersion::V66 ? 11 : 15;
+  for (uint32_t id = 0; id < count; ++id) {
+    std::wstring name;
+    if (!dataFile.empty()) {
+      name = legacyTableText(dataFile, 59540 + size_t(id) * 16, nameWidth);
+    } else if (names) {
+      try {
+        name = gameText(
+            session, checkedAddress(names, uint64_t(id) * 16, nameWidth),
+            nameWidth);
+      } catch (...) {
+      }
+    }
+    if (name.empty() || name == L"非法字符")
+      name = L"必杀" + std::to_wstring(id);
     window_.addList(L"listview_mk",
-                    std::to_wstring(id) + L"：必杀" + std::to_wstring(id), id);
+                    std::to_wstring(id) + L"：" + name, id);
+  }
   if (window_.listCount(L"listview_mk") > 0)
     SendMessageW(window_.control(L"listview_mk"), LB_SETCURSEL,
-                 WPARAM(std::min(previous, window_.listCount(L"listview_mk") - 1)), 0);
+                 WPARAM(std::clamp(previous, 0,
+                                   window_.listCount(L"listview_mk") - 1)),
+                 0);
   loadFatal();
 }
 
@@ -1144,10 +1815,17 @@ void Win32Business::loadFatal() {
   const wchar_t *levels[] = {L"mk_input_1_2", L"mk_input_1_4",
                              L"mk_input_1_6", L"mk_input_1_8",
                              L"mk_input_1_10"};
+  const auto personCount = profile().limit("person_count", 1024);
+  fatalRaw_ = record.persons;
   for (size_t i = 0; i < 5; ++i) {
-    window_.selectComboData(persons[i], record.persons[i]);
+    const auto raw = record.persons[i];
+    const auto shown = raw < personCount ? raw : uint16_t(personCount);
+    fatalShown_[i] = uint16_t(shown);
+    if (!window_.selectComboData(persons[i], shown))
+      window_.setComboIndex(persons[i], -1);
     window_.setText(levels[i], record.levels[i]);
   }
+  fatalLoaded_ = true;
   window_.setText(L"mk_input_1_11", record.value);
 }
 
@@ -1164,8 +1842,16 @@ void Win32Business::saveFatal() {
   const wchar_t *levels[] = {L"mk_input_1_2", L"mk_input_1_4",
                              L"mk_input_1_6", L"mk_input_1_8",
                              L"mk_input_1_10"};
+  const auto personCount = profile().limit("person_count", 1024);
   for (size_t i = 0; i < 5; ++i) {
-    record.persons[i] = uint16_t(window_.comboData(persons[i], 0xff));
+    const auto selected = window_.comboData(persons[i], 0xffff);
+    uint16_t value = 0;
+    const auto raw = fatalLoaded_ ? fatalRaw_[i] : uint16_t(selected);
+    const auto shown = fatalLoaded_ ? fatalShown_[i] : uint16_t(selected);
+    if (!resolveFatalPerson(raw, shown, uint16_t(selected),
+                            uint16_t(personCount), value))
+      throw Error("必杀人物选择无效");
+    record.persons[i] = value;
     record.levels[i] = uint8_t(window_.number(levels[i], 0xff, "必杀领悟等级"));
   }
   record.value = uint8_t(window_.number(L"mk_input_1_11", 0xff, "必杀效果值"));
@@ -1218,11 +1904,13 @@ void Win32Business::refreshDiy() {
       diy.expand(window_.diySection(), window_.diyOffset(), 1000);
   window_.clearControl(L"listview_diy");
   const auto profile = this->profile();
-  for (const auto &item : window_.diyVisible()) {
+  for (auto &item : window_.diyVisible()) {
     std::wstring explanation;
     uint32_t value = 0;
+    Bytes raw;
     try {
-      value = session->u(item.address, item.width, false);
+      raw = session->read(item.address, item.width);
+      value = uint32_t(number(raw, 0, item.width));
       if (item.kind == "战场编号") {
         const auto total = profile.limit("battle_ours", 20) +
                            profile.limit("battle_friends", 40) +
@@ -1231,14 +1919,13 @@ void Win32Business::refreshDiy() {
           const auto unit = BattleService(session, profile).read(size_t(value));
           explanation = unit.dataId == 0xffff
                             ? L"空"
-                            : nativePersonNameImpl(session, profile,
-                                                   unit.dataId);
+                            : personName(unit.dataId);
         } else {
           explanation = L"无效编号";
         }
       } else if (item.kind == "Data编号") {
         explanation = value < profile.limit("person_count", 1024)
-                          ? nativePersonNameImpl(session, profile, uint16_t(value))
+                          ? personName(uint16_t(value))
                           : L"无效编号";
       } else if (item.kind == "宝物") {
         explanation = value < profile.limit("item_count", 255)
@@ -1253,6 +1940,9 @@ void Win32Business::refreshDiy() {
                     hexAddress(item.address), std::to_wstring(item.width),
                     fromUtf8(item.explanation)},
                    item.address);
+    // Keep the raw bytes on the model so saveDiyValue can compare-exchange the
+    // exact cell that was displayed (Python stores the same snapshot).
+    item.raw = std::move(raw);
   }
 }
 
@@ -1265,14 +1955,35 @@ void Win32Business::saveDiyValue() {
   if (size_t(row) >= items.size())
     throw Error("自定义行号越界");
   const auto &item = items[size_t(row)];
-  uint32_t value = 0;
+  std::wstring text = window_.tableCellText(L"listview_diy", row, 1);
+  const auto begin = text.find_first_not_of(L" \t\r\n");
+  const auto end = text.find_last_not_of(L" \t\r\n");
+  if (begin == std::wstring::npos)
+    throw Error("自定义值不能为空");
+  text = text.substr(begin, end - begin + 1);
+  const uint64_t maximum =
+      item.width == 4 ? UINT32_MAX
+                      : (uint64_t(1) << (item.width * 8)) - 1;
+  uint64_t value = 0;
+  size_t used = 0;
   try {
-    value = uint32_t(std::stoull(
-        window_.tableCellText(L"listview_diy", row, 1), nullptr, 10));
+    value = std::stoull(text, &used, 0);
+    if (used != text.size())
+      throw Error("自定义值无效");
+    if (value > maximum)
+      throw Error("自定义值越界");
+  } catch (const Error &) {
+    throw;
   } catch (...) {
-    value = 0;
+    throw Error("自定义值无效");
   }
-  session->writeU(item.address, value, item.width, false);
+  if (item.raw.size() != item.width)
+    throw Error("自定义读取快照不存在，请刷新");
+  Bytes replacement(item.width);
+  putNumber(replacement, 0, item.width, value);
+  if (replacement != item.raw)
+    session->guardedCompareExchangeTransaction(
+        {{item.address, item.raw, replacement, false, false}});
   window_.setStatus(L"自定义变量已写入");
   refreshDiy();
 }
@@ -1303,7 +2014,10 @@ void Win32Business::saveDiy() {
 void Win32Business::advanceDiyWindow() {
   if (window_.diyVisible().size() < 1000)
     return;
-  window_.diyOffset() += window_.diyVisible().size();
+  const auto next = window_.diyOffset() + window_.diyVisible().size();
+  if (window_.diy().expand(window_.diySection(), next, 1).empty())
+    return;
+  window_.diyOffset() = next;
   refreshDiy();
 }
 

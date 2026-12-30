@@ -1,4 +1,5 @@
 #include "win32_mainwindow.hpp"
+#include "win32_business.hpp"
 #include "platform.hpp"
 
 #include "win32_control_table.inc"
@@ -207,16 +208,138 @@ int main() {
   for (const auto &child : children)
     check(child.text != L"省略攻击动作",
           "stale omit-attack-action label is still present");
+  check(window.text(L"label_window1").empty(),
+        "game-name line must start empty");
+  check(window.text(L"label_window2") == L"未附加",
+        "status line must start as 未附加");
+  const HWND pageTitle = window.control(L"label_title");
+  check(pageTitle != nullptr && !IsWindowVisible(pageTitle),
+        "page title must stay hidden near the pivot");
+  check(window.text(L"label_title").empty(),
+        "page title text must be cleared");
   const Child *pivot = byName(children, L"label_pivot");
   check(pivot != nullptr, "pivot control is missing");
-  if (pivot)
+  if (pivot) {
     check(SendMessageW(pivot->handle, STM_GETIMAGE, IMAGE_BITMAP, 0) != 0,
           "pivot bitmap resource is missing");
+    // The pivot must receive mouse input.  A plain SS_BITMAP static is
+    // mouse-transparent, so this is the regression guard for drag-to-attach.
+    check(SendMessageW(pivot->handle, WM_NCHITTEST, 0, MAKELPARAM(0, 0)) ==
+              HTCLIENT,
+          "pivot must receive mouse input");
+    SendMessageW(pivot->handle, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(5, 5));
+    check(window.text(L"label_window2").find(L"请将准星拖至") !=
+              std::wstring::npos,
+          "pivot press must begin window selection");
+    check(!IsWindowVisible(pageTitle),
+          "page title must stay hidden while dragging");
+    const HWND preview = window.dragPreviewForTest();
+    const HCURSOR dragCursor = window.dragCursorForTest();
+    check((preview != nullptr && IsWindowVisible(preview)) ||
+              dragCursor != nullptr,
+          "pivot drag preview must be visible");
+    bool strayDragText = false;
+    for (const auto &child : children) {
+      wchar_t text[512] = {};
+      GetWindowTextW(child.handle, text, 511);
+      if (wcsncmp(text, L"拖动", 2) == 0)
+        strayDragText = true;
+    }
+    check(!strayDragText, "no control may display a stray 拖动 fragment");
+    SendMessageW(root, WM_RBUTTONDOWN, MK_RBUTTON, MAKELPARAM(5, 5));
+    check(window.text(L"label_window2") == L"未附加",
+          "pivot cancel must reset the status");
+    check(!IsWindowVisible(preview), "pivot drag preview must be hidden");
+    check(IsWindowVisible(pivot->handle), "pivot must be restored after cancel");
+  }
+
+  // Static combo items and a usable drop-down height.
+  {
+    const HWND strategy = window.control(L"war_input_11");
+    const HWND direction = window.control(L"war_input_16");
+    const HWND buff = window.control(L"war_input_17");
+    check(SendMessageW(strategy, CB_GETCOUNT, 0, 0) == 7,
+          "strategy combo must have seven items");
+    check(SendMessageW(direction, CB_GETCOUNT, 0, 0) == 5,
+          "direction combo must have five items");
+    check(SendMessageW(buff, CB_GETCOUNT, 0, 0) == 3,
+          "buff combo must have three items");
+    // 未命中必须清空选择，不能静默选中 0 号项。
+    check(!window.selectComboData(L"war_input_27", 999999),
+          "missing combo data must report failure");
+    check(window.comboIndex(L"war_input_27") == -1,
+          "missing combo data must clear the selection");
+    check(window.selectComboData(L"war_input_27", 2),
+          "valid combo data must select its row");
+    check(window.comboIndex(L"war_input_27") == 2,
+          "valid combo data selected the wrong row");
+    window.setComboIndex(L"war_input_27", 0);
+    window.showPage(2);
+    SendMessageW(strategy, CB_SHOWDROPDOWN, TRUE, 0);
+    RECT drop{};
+    const LRESULT dropped =
+        SendMessageW(strategy, CB_GETDROPPEDCONTROLRECT, 0,
+                     reinterpret_cast<LPARAM>(&drop));
+    SendMessageW(strategy, CB_SHOWDROPDOWN, FALSE, 0);
+    if (dropped)
+      check(drop.bottom - drop.top >= 100,
+            "combo drop-down list must show multiple rows");
+    window.showPage(0);
+  }
+
+  // The talent page starts in the legacy 3+1 layout; extended-only controls
+  // must not overlap the base layout before a 6.6 profile is attached.
+  {
+    window.showPage(4);
+    check(IsWindowVisible(window.control(L"power_input_1_5")),
+          "legacy talent value must be visible");
+    check(!IsWindowVisible(window.control(L"power_input_1_6")),
+          "extended talent value must start hidden");
+    check(!IsWindowVisible(window.control(L"power_label_1_2")),
+          "extended talent label must start hidden");
+    check(!IsWindowVisible(window.control(L"power_input_1_9")),
+          "extended job combo must start hidden");
+    window.showPage(0);
+  }
+
+  // Double-click on the value column must create an in-place editor, and
+  // Enter must commit the new text back to the table cell.
+  {
+    window.showPage(5);
+    window.clearControl(L"listview_var_1");
+    window.addRow(L"listview_var_1", {L"7", L"True", L"0x401000"}, 7);
+    const HWND table = window.control(L"listview_var_1");
+    NMITEMACTIVATE activate{};
+    activate.hdr.hwndFrom = table;
+    activate.hdr.idFrom = UINT(GetDlgCtrlID(table));
+    activate.hdr.code = NM_DBLCLK;
+    activate.iItem = 0;
+    activate.iSubItem = 1;
+    SendMessageW(root, WM_NOTIFY, activate.hdr.idFrom,
+                 reinterpret_cast<LPARAM>(&activate));
+    HWND editor = FindWindowExW(GetParent(table), nullptr, L"EDIT", L"True");
+    check(editor != nullptr, "double click must create a cell editor");
+    if (editor) {
+      SetWindowTextW(editor, L"False");
+      SendMessageW(editor, WM_KEYDOWN, VK_RETURN, 0);
+      check(window.tableCellText(L"listview_var_1", 0, 1) == L"False",
+            "cell editor must commit on Enter");
+    }
+    window.showPage(0);
+  }
   const Child *merit = byName(children, L"item_7");
   check(merit && merit->text.find(L"功勋池") != std::wstring::npos,
         "merit pool label differs");
   const Child *kill = byName(children, L"war_kill");
   check(kill && kill->text == L"区域灭敌", "area kill label differs");
+
+  // Warehouse row text parity: empty, invalid id and id:name.
+  check(warehouseRowText(0xff, 255, L"x") == L"空",
+        "empty warehouse slot label differs");
+  check(warehouseRowText(0xfe, 10, L"x") == L"无效编号：254",
+        "invalid warehouse id label differs");
+  check(warehouseRowText(3, 255, L"剑") == L"3：剑",
+        "warehouse item label differs");
 
   // Tables must have real columns, otherwise they render as empty boxes.
   const struct TableCase {
@@ -241,7 +364,6 @@ int main() {
 
   // Row data: lParam is the only source of truth, cells must round-trip.
   {
-    const HWND list = window.control(L"listview_var_1");
     window.clearControl(L"listview_var_1");
     window.addRow(L"listview_var_1", {L"7", L"True", L"0x401000"}, 7);
     check(window.listCount(L"listview_var_1") == 1, "addRow did not append");

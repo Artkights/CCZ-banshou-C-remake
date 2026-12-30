@@ -39,10 +39,18 @@ void SessionController::loop() {
 }
 uint64_t SessionController::attach(HWND window, int versionHint,
                                    bool readOnly) {
-  std::lock_guard<std::mutex> l(mutex_);
   if (!window || !IsWindow(window))
     throw Error("目标窗口已关闭或无效");
-  if (state_ == SessionState::Attached && process_.window == window &&
+  return startAttach(locateProcess(window), versionHint, readOnly);
+}
+uint64_t SessionController::attachPid(DWORD pid, int versionHint,
+                                      bool readOnly) {
+  return startAttach(locateProcessByPid(pid), versionHint, readOnly);
+}
+uint64_t SessionController::startAttach(const ProcessInfo &process,
+                                        int versionHint, bool readOnly) {
+  std::lock_guard<std::mutex> l(mutex_);
+  if (state_ == SessionState::Attached && process_.pid == process.pid &&
       session_ && session_->alive() && session_->readOnly == readOnly)
     return generation_;
   auto gen = ++generation_;
@@ -52,9 +60,9 @@ uint64_t SessionController::attach(HWND window, int versionHint,
   cv_.notify_all();
   if (onState)
     onState(state_, gen, "");
-  queue_.push_back([this, window, versionHint, gen, readOnly] {
+  queue_.push_back([this, process, versionHint, gen, readOnly] {
     try {
-      auto pi = locateProcess(window);
+      const auto pi = process;
       auto mem = std::make_shared<Win32MemoryBackend>(pi.pid, readOnly);
       auto s = std::make_shared<MemorySession>(mem, pi.base, pi.size, pi.pid);
       s->imagePath = pi.path;
@@ -82,6 +90,11 @@ uint64_t SessionController::attach(HWND window, int versionHint,
       }
       if (lastError)
         std::rethrow_exception(lastError);
+      // Profile addresses are reference VAs based on the disk image base.
+      // Translate them to the live module base with the same reference the
+      // Python MemorySession uses (disk preferred image base).
+      if (p.imageBase)
+        s->referenceBase = p.imageBase;
       try {
         RuntimeModuleImage runtime(pi.path, s);
         registry.enrichLegacyDirect(p, runtime);

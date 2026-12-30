@@ -5,6 +5,7 @@
 #include "memory.hpp"
 #include "profile.hpp"
 #include "session.hpp"
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -31,12 +32,17 @@ public:
   HWND toolButton(int index) const;
   int currentPage() const { return currentPage_; }
   int toolbarHeight() const { return toolbarHeight_; }
+  HWND dragPreviewForTest() const { return dragPreview_; }
+  HCURSOR dragCursorForTest() const { return dragCursor_; }
   void showPage(int page);
   void applyInitialState();
 
   const std::wstring &startupError() const { return startupError_; }
 
   bool attachPid(uint32_t pid, bool readOnly = false);
+  bool attachWindow(HWND target, bool readOnly = false);
+  bool waitForAttach(DWORD timeoutMs);
+  void refreshAttachedWindow();
   void toggleControl(int index);
   std::shared_ptr<MemorySession> session() const { return memory_; }
   EngineProfile profile() const { return profile_; }
@@ -50,6 +56,7 @@ public:
   int32_t signedNumber(const wchar_t *name, const char *label) const;
   bool checked(const wchar_t *name) const;
   void setChecked(const wchar_t *name, bool value);
+  bool enabled(const wchar_t *name) const;
   int comboIndex(const wchar_t *name) const;
   void setComboIndex(const wchar_t *name, int index);
   uint64_t comboData(const wchar_t *name, uint64_t fallback = 0) const;
@@ -80,7 +87,7 @@ public:
   void onCommand(int id, HWND control, WORD notification);
   void onNotify(NMHDR *header);
   void onTimer(UINT_PTR timer);
-  void onSessionState(uint64_t generation);
+  void onSessionState(WPARAM wparam, LPARAM lparam);
   HBRUSH onCtlColor(UINT message, HDC dc, HWND child);
   void paintTool(DRAWITEMSTRUCT *item);
 
@@ -89,19 +96,67 @@ public:
 
 private:
   int idOf(const wchar_t *name) const;
+  // Notification dispatch uses the generated control kind instead of relying
+  // on CBN_SELCHANGE/LBN_SELCHANGE both being 1.
+  int controlKindOf(int id) const;
   bool createImpl();
   void wireBusiness();
   void createFrame();
   void createControls();
   void createTools();
+  void initializeDiy();
   void beginWindowSelection();
   void hoverWindowSelection();
   void finishWindowSelection(bool attach);
+  void showDragPreview();
+  void moveDragPreview();
+  void hideDragPreview();
+  std::wstring windowDisplayName(HWND target) const;
+  void setControlPatch(int index, bool on);
+  void beginCellEdit(const wchar_t *name, HWND list, int row, int column);
+  void endCellEdit(bool commit);
+  void onContextMenu(HWND source, POINT screenPoint);
+  void onDiyScroll(bool upward);
+  int selectedVersionHint() const;
+  void releaseControlPatches();
+  void resetSessionState();
+  // Control patches are probed from the owning session, never re-resolved from
+  // stale disk bytes.  External patches are shown but never taken over.
+  struct ControlPatchObservation {
+    enum class State { Unavailable, Original, Patched, Mixed };
+    State state = State::Unavailable;
+    std::wstring reason;
+    std::vector<ResolvedPatch> sites;
+  };
+  ControlPatchObservation observeControlPatch(int index);
+  ControlPatchObservation observeNativeAutoReturn(const PEImage &image) const;
+  ControlPatchObservation observeLegacyAutoReturn(const PEImage &image) const;
+  ControlPatchObservation observeCachedPatch(int index) const;
+  void probeControlPatches(bool force = false);
+  Bytes legacyReturnStub(uint32_t allocation, uint32_t target) const;
+  bool enableLegacyAutoReturn();
+  void setManagedAI(bool on);
+  struct ManagedUnit { uint32_t address, id; uint8_t ai; };
+  std::vector<ManagedUnit> managedUnits_;
+  void disableLegacyAutoReturn();
+  void releaseDynamicAutoReturn();
+  void handleAttachedProcessExit();
   static LRESULT CALLBACK proc(HWND hwnd, UINT message, WPARAM wparam,
                                LPARAM lparam);
   static LRESULT CALLBACK containerProc(HWND hwnd, UINT message, WPARAM wparam,
                                         LPARAM lparam, UINT_PTR id,
                                         DWORD_PTR ref);
+  static LRESULT CALLBACK controlProc(HWND hwnd, UINT message, WPARAM wparam,
+                                      LPARAM lparam, UINT_PTR id,
+                                      DWORD_PTR ref);
+  static LRESULT CALLBACK cellProc(HWND hwnd, UINT message, WPARAM wparam,
+                                   LPARAM lparam, UINT_PTR id, DWORD_PTR ref);
+
+  struct SessionNotice {
+    SessionState state = SessionState::Detached;
+    uint64_t generation = 0;
+    std::string error;
+  };
 
   HINSTANCE instance_ = nullptr;
   HWND hwnd_ = nullptr;
@@ -117,6 +172,7 @@ private:
   int currentPage_ = 0;
   int toolbarHeight_ = 30;
   bool diagnostic_ = false;
+  SessionController session_;
   std::shared_ptr<MemorySession> memory_;
   EngineProfile profile_;
   uint64_t sessionGeneration_ = 0;
@@ -124,6 +180,29 @@ private:
   bool selecting_ = false;
   HWND hoverWindow_ = nullptr;
   HWND editCell_ = nullptr;
+  HWND editList_ = nullptr;
+  int editRow_ = -1;
+  int editColumn_ = -1;
+  bool endingCellEdit_ = false;
+  bool diyPaging_ = false;
+  int comboDropHeight_ = 0;
+  HWND dragPreview_ = nullptr;
+  HBITMAP dragBitmap_ = nullptr;
+  HCURSOR dragCursor_ = nullptr;
+  HWND attachedWindow_ = nullptr;
+  std::wstring attachedTitle_;
+  std::array<bool, 7> patchOwned_{};
+  std::array<std::wstring, 7> patchReasons_{};
+  std::array<std::vector<ResolvedPatch>, 7> patchSites_;
+  std::array<bool, 7> patchSitesReady_{};
+  DWORD lastPatchProbe_ = 0;
+  struct DynamicAutoReturn {
+    bool active = false;
+    uint32_t allocation = 0;
+    uint32_t first = 0, second = 0;
+    std::array<Bytes, 2> originals;
+    std::array<Bytes, 2> branches;
+  } dynamicAutoReturn_;
   std::wstring statusText_;
   std::wstring startupError_;
   DiyCsv diy_;

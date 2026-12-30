@@ -153,7 +153,7 @@ void testProfile() {
   auto legacy66 = registry.legacy(6);
   CHECK(legacy66.consumableItemIds.size() == 352);
   CHECK(legacy66.boolVariables.storage == VariableStorage::Bitset);
-  CHECK(legacy66.boolVariables.writableCount == 2048);
+  CHECK(legacy66.boolVariables.writableCount == 1536);
   CHECK(legacy66.boolVariables.browseCount == 2048);
   CHECK(legacy66.ptrVariables.recordCount == 481);
   CHECK(legacy66.ptrVariables.base == 0x00506000);
@@ -195,9 +195,94 @@ void testProfile() {
     CHECK(detected.consumables.idMin == 160);
     CHECK(detected.consumables.idMax == 511);
     CHECK(detected.limit("item_record_count") == 256);
-    CHECK(detected.boolVariables.writableCount == 2048);
+    CHECK(detected.boolVariables.writableCount == 1536);
     CHECK(detected.boolVariables.browseCount == 2048);
     CHECK(detected.ptrVariables.recordCount == 481);
+  }
+  auto sample64 = envPath(L"BANSHOU_SAMPLE_64");
+  if (!sample64.empty() && std::filesystem::exists(std::filesystem::path(sample64))) {
+    auto detected = registry.detect(sample64);
+    CHECK(detected.version == EngineVersion::V64);
+    CHECK(detected.consumables.storageCount == 105);
+    CHECK(detected.limit("item_name_size") == 17);
+    CHECK(detected.boolVariables.recordCount == 4096);
+    CHECK(detected.boolVariables.writableCount == 1536);
+  }
+
+  // Job names: the classic table is a 9-byte fixed record array.  Person and
+  // talent pages must share this one reader (see readJobNames).
+  {
+    auto backend = fakeBackend(0x500000, 0x100);
+    MemorySession session(backend, 0x500000, 0x100);
+    const char *rows[] = {"\xC8\xBA\xD0\xDB", "\xD3\xA2\xD0\xDB",
+                          "\xC6\xEF\xB1\xF8"};
+    for (size_t i = 0; i < 3; ++i)
+      std::memcpy(backend->regions[0x500000].data() + i * 9, rows[i],
+                  std::strlen(rows[i]));
+    EngineProfile profile;
+    profile.addresses["job_names"] = 0x400000;
+    profile.limits["effect_job_count"] = 3;
+    const auto names =
+        readJobNames(std::make_shared<MemorySession>(session), profile);
+    CHECK(names.size() == 3);
+    CHECK(names[0] == L"群雄");
+    CHECK(names[1] == L"英雄");
+    CHECK(names[2] == L"骑兵");
+
+    EngineProfile missing;
+    missing.limits["effect_job_count"] = 2;
+    const auto fallback = readJobNames(nullptr, missing);
+    CHECK(fallback.size() == 2);
+    CHECK(fallback[0] == L"兵种0");
+    CHECK(fallback[1] == L"兵种1");
+    CHECK(decodeGameText(Bytes{}) == L"");
+    CHECK(decodeGameText(Bytes{'A', 0}) == L"A");
+
+    // Pointer layout fallback: 4-byte pointers to actual strings.
+    auto pointerBackend = fakeBackend(0x500000, 0x100);
+    pointerBackend->regions[0x600000] = Bytes(0x100);
+    MemorySession pointerSession(pointerBackend, 0x500000, 0x100);
+    const uint32_t pointers[] = {0x600000, 0x600020, 0x600040};
+    for (size_t i = 0; i < 3; ++i) {
+      const auto bytes = Bytes{
+          uint8_t(pointers[i] & 0xff), uint8_t((pointers[i] >> 8) & 0xff),
+          uint8_t((pointers[i] >> 16) & 0xff),
+          uint8_t((pointers[i] >> 24) & 0xff)};
+      std::memcpy(pointerBackend->regions[0x500000].data() + i * 4,
+                  bytes.data(), 4);
+      std::memcpy(pointerBackend->regions[0x600000].data() + i * 0x20, rows[i],
+                  std::strlen(rows[i]));
+    }
+    const auto pointerNames = readJobNames(
+        std::make_shared<MemorySession>(pointerSession), profile);
+    CHECK(pointerNames.size() == 3);
+    CHECK(pointerNames[0] == L"群雄");
+    CHECK(pointerNames[2] == L"骑兵");
+  }
+
+  // Fatal rows keep their raw person id unless the user actually edits it.
+  {
+    uint16_t value = 0;
+    CHECK(resolveFatalPerson(0xffff, 1024, 1024, 1024, value));
+    CHECK(value == 0xffff);
+    CHECK(resolveFatalPerson(5, 5, 5, 1024, value));
+    CHECK(value == 5);
+    CHECK(resolveFatalPerson(5, 5, 9, 1024, value));
+    CHECK(value == 9);
+    CHECK(resolveFatalPerson(5, 5, 1024, 1024, value));
+    CHECK(value == 1024);
+    CHECK(!resolveFatalPerson(5, 5, 1025, 1024, value));
+
+    // 未展示位必须保留：行动只改 bit1-2，老版健康只改 bit1-4。
+    CHECK(mergeActionFlag(0x87, false) == 0x81);
+    CHECK(mergeActionFlag(0x80, true) == 0x86);
+    CHECK(mergeLegacyHealth(0xa1, true, false, false, false) == 0xa3);
+    CHECK(mergeLegacyHealth(0xa1, false, false, false, false) == 0xa1);
+    // 人物阵营：未改动保留非标准值，改动后才写 0/255。
+    CHECK(mergeOursFlag(1, false) == 1);
+    CHECK(mergeOursFlag(1, true) == 0);
+    CHECK(mergeOursFlag(0, true) == 0);
+    CHECK(mergeOursFlag(2, false) == 2);
   }
 }
 
@@ -214,7 +299,7 @@ void testItem() {
   for (size_t index = 0; index < 200; ++index)
     region[0x1000 + index * 3] = 0xff;
   for (size_t item = 0; item < 3; ++item)
-    region[0x2000 + item * 25 + 0x14] = 0x00;
+    region[0x2000 + item * 25 + 0x18] = item < 2 ? 1 : 0;
   MemorySession session(backend, 0x400000, 0x4000);
   WarehouseService warehouse(std::make_shared<MemorySession>(session), profile);
   CHECK(warehouse.addAllTreasures(9, 0xff) == 2);
@@ -303,6 +388,15 @@ void testVariable() {
   bool rejected = false;
   try {
     variables.writeBool(1536, true);
+  } catch (...) {
+    rejected = true;
+  }
+  CHECK(rejected);
+  CHECK(!variables.readBool(1536));
+  CHECK(!variables.readBool(2047));
+  rejected = false;
+  try {
+    variables.writeBool(2047, true);
   } catch (...) {
     rejected = true;
   }
@@ -408,11 +502,27 @@ void testTransaction() {
   CHECK(number(battleBytes, 0x10, 4) == 0x11223344);
   CHECK(battleBackend->regions[0x405000][3] == 9);
 
+  // 非 RS 战场状态只写 HP/MP，不写 SP。
+  {
+    battleBackend->regions[0x407000][6] = 0;
+    battleBackend->regions[0x405000][3] = 0x77;
+    BattleRecord partial{};
+    partial.dataId = 3;
+    partial.hp = 42;
+    partial.mp = 43;
+    partial.sp = 9;
+    battle.write(0, partial);
+    CHECK(number(battleBackend->regions[0x400000], 0x10, 4) == 42);
+    CHECK(number(battleBackend->regions[0x400000], 0x14, 4) == 43);
+    CHECK(battleBackend->regions[0x405000][3] == 0x77);
+    battleBackend->regions[0x407000][6] = 1;
+  }
+
   BattleState state{3, 7, 9, 4, 5};
   battle.writePage(0, record, state);
   CHECK(battleBackend->regions[0x408000][3] == 7);
   CHECK(battleBackend->regions[0x408000][2] == 2);
-  CHECK(battleBackend->regions[0x408000][0x11] == 5);
+  CHECK(battleBackend->regions[0x408000][0x11] == 0);
   CHECK(battleBackend->regions[0x407000][6] == 17);
 
   auto warehouseBackend = fakeBackend(0x400000, 0x4000);

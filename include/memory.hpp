@@ -10,6 +10,10 @@ struct CompareWriteEntry {
   bool code = false;
 };
 ProcessInfo locateProcess(HWND window);
+// Attach by PID without requiring a visible main window (Python --attach-pid
+// works during the engine's loading phase).  window is filled when a
+// top-level window for that PID exists.
+ProcessInfo locateProcessByPid(DWORD pid);
 class IMemoryBackend {
 public:
     virtual ~IMemoryBackend() = default;

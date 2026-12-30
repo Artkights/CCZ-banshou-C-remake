@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(BanshouNative VERSION 1.0.0 LANGUAGES C CXX RC)
+project(BanshouNative VERSION 2.0.2 LANGUAGES C CXX RC)
 if(NOT WIN32 OR NOT MSVC)
   message(FATAL_ERROR "Use MSVC on Windows")
 endif()

@@ -14,24 +14,25 @@ C++ 侧已完成与 Python 版的功能、UI、写安全等价迁移：
 - 画像：6.1–6.6；6.6 标准 352 消耗品槽、6.4/6.5 105 槽、6.1–6.3 43 槽分段、
   单 EXE 256 槽；物品 255/256/512 行；6.6 布尔 1536 可写/2048 浏览、481 指针。
 - 写安全：人物、战场、仓库、天赋、专属/套装、必杀全部改为“快照 + 比较交换 +
-  回滚”，未触碰字节保留原值。
+  回滚”，未触碰字节保留原值；控制页 2.0.2 允许手动取消完整识别的补丁，详见 [验证说明](docs/control-2.0.2.md)。
+- 自动回归：6.6 原生三站点补丁 + 6.1–6.5 动态 stub（分配、重定位、整批写入、解绑还原）。
+- 附加：支持准星拖动与 `--attach-pid` 直接附加，后者不要求游戏已创建可见窗口。
 - 证据：`--evidence-static/oracle/runtime/inspect/verify/manifest` 与 Python
   `evidence_collector.py` 的 bundle schema 1.0、规范化摘要和清单兼容；运行时
   采集已用断点进程实测。
 - 契约：`resources/baseline.json` 的 399 条 Python 测试全部有终态
   （`covered:<ctest>` 或 `not-applicable:<reason>`），`coverage_contracts`
   强制校验，不允许 `pending`。
-- CTest 14 项全部通过：`native_contracts`、`lifecycle`、`win32_ui_contracts`、
-  `memory/profile/item/variable/transaction/evidence/cli/startup/coverage/
-  verify_release/platform_contracts`。
+- CTest 16 项全部通过：`native_contracts`、`lifecycle`、`startup_alive`、
+  `win32_ui_contracts`、`memory/profile/item/variable/transaction/remote/
+  evidence/cli/coverage/verify_release/platform/startup_contracts`。
 
-详见 `docs/spec.md`、`docs/tasks.md`、`docs/python_cpp_migration_matrix.csv`。
+详见 `docs/spec.md`、`docs/tasks.md`、`docs/python_parity_gap.md`。
 
 ## 构建与测试
 
 ```powershell
-cmake -S . -B C:\banshou-build\cmake4d -G "Visual Studio 17 2022" -A Win32 `
-  -DCMAKE_PREFIX_PATH=D:/Win32/5.14.2/msvc2017
+cmake -S . -B C:\banshou-build\cmake4d -G "Visual Studio 17 2022" -A Win32
 cmake --build C:\banshou-build\cmake4d --config Release --parallel 2
 ctest --test-dir C:\banshou-build\cmake4d -C Release --output-on-failure
 ```
@@ -77,8 +78,8 @@ bundle 的 `bundleDigest`、`rawSampleDigest`、`manifest.json` 与 Python
 当前发布（2026-11-17，单文件原生版）：
 
 - 模式：`single-exe-native`
-- EXE：`dist\扳手.exe`，2,744,832 字节
-- SHA256：`BAA2F9354CBB4C93BAA36143AA03C26B90919CC9C48588644BF977A44B3E05BB`
+- EXE：`dist\扳手.exe`，2,899,968 字节
+- SHA256：`89F9FDA6EE1B0C2AF53A5914C8190A78932E888045E215930643547272419537`
 - 导入：BCRYPT / COMCTL32 / COMDLG32 / DBGHELP / GDI32 / KERNEL32 / OLE32 / SHELL32 / USER32 / VERSION
 
 ## 界面与功能覆盖

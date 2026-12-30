@@ -1,9 +1,209 @@
 #include "game.hpp"
+#include <algorithm>
 #include <map>
 namespace banshou {
+namespace {
+// Loads the 25-byte metadata rows exactly like the Python split loader:
+// Data.e5 0..103, Star.e5 104..255, then the optional 256..511 extension.
+bool loadItemRowsFromDisk(const EngineProfile &profile,
+                          const std::wstring &exePath, uint32_t count,
+                          std::vector<Bytes> &rows) {
+  constexpr size_t kRowSize = 25;
+  constexpr size_t kLowOffset = 33164;
+  constexpr uint32_t kLowCount = 104;
+  constexpr uint32_t kHighCount = 152;
+  constexpr size_t kExtensionOffset = 3800;
+  constexpr uint32_t kExtensionCount = 256;
+  if (profile.version == EngineVersion::V61 ||
+      profile.version == EngineVersion::V62 ||
+      profile.version == EngineVersion::V63 ||
+      profile.version == EngineVersion::V63MP)
+    return false;
+  const auto root = parentPath(exePath);
+  if (root.empty())
+    return false;
+  Bytes dataFile, starFile;
+  try {
+    dataFile = readFile(root + L"\\Data.e5");
+  } catch (...) {
+  }
+  try {
+    starFile = readFile(root + L"\\Star.e5");
+  } catch (...) {
+  }
+  if (dataFile.size() < kLowOffset + kLowCount * kRowSize ||
+      starFile.size() < kHighCount * kRowSize)
+    return false;
+  rows.clear();
+  rows.reserve(count);
+  for (uint32_t id = 0; id < count; ++id) {
+    const Bytes *source = nullptr;
+    size_t offset = 0;
+    if (id < kLowCount) {
+      source = &dataFile;
+      offset = kLowOffset + size_t(id) * kRowSize;
+    } else if (id < kLowCount + kHighCount) {
+      source = &starFile;
+      offset = size_t(id - kLowCount) * kRowSize;
+    } else if (id < kLowCount + kHighCount + kExtensionCount &&
+               starFile.size() >= kExtensionOffset +
+                                       size_t(kExtensionCount) * kRowSize) {
+      source = &starFile;
+      offset = kExtensionOffset +
+               size_t(id - kLowCount - kHighCount) * kRowSize;
+    }
+    if (!source || offset + kRowSize > source->size())
+      rows.emplace_back();
+    else
+      rows.emplace_back(source->begin() + offset,
+                        source->begin() + offset + kRowSize);
+  }
+  return true;
+}
+bool itemRowIsTreasure(const EngineProfile &profile, const Bytes &row) {
+  if (row.size() < 0x19)
+    return false;
+  if (profile.version == EngineVersion::V61 ||
+      profile.version == EngineVersion::V62 ||
+      profile.version == EngineVersion::V63 ||
+      profile.version == EngineVersion::V63MP)
+    return row[0x14] != 0xff;
+  return row[0x18] == 1;
+}
+}  // namespace
 static uint32_t addr(const EngineProfile &p, const char *k, uint32_t fallback) {
   return p.address(k, fallback);
 }
+
+std::wstring decodeGameText(const Bytes &bytes) {
+  const auto end = std::find(bytes.begin(), bytes.end(), uint8_t(0));
+  const int count = int(end - bytes.begin());
+  if (count <= 0)
+    return {};
+  for (UINT codePage : {UINT(54936), UINT(936), UINT(CP_UTF8)}) {
+    const int needed = MultiByteToWideChar(
+        codePage, MB_ERR_INVALID_CHARS, reinterpret_cast<LPCCH>(bytes.data()),
+        count, nullptr, 0);
+    if (!needed)
+      continue;
+    std::wstring out(size_t(needed), L'\0');
+    MultiByteToWideChar(codePage, MB_ERR_INVALID_CHARS,
+                        reinterpret_cast<LPCCH>(bytes.data()), count,
+                        out.data(), needed);
+    return out;
+  }
+  return L"名称解码失败";
+}
+
+std::vector<std::wstring> readJobNames(
+    const std::shared_ptr<MemorySession> &session, const EngineProfile &profile) {
+  const uint32_t jobs = profile.limit("effect_job_count", 80);
+  std::vector<std::wstring> names;
+  names.reserve(jobs);
+  const uint32_t table = profile.address("job_names", 0);
+  const auto fallback = [](uint32_t index) {
+    return L"兵种" + std::to_wstring(index);
+  };
+  const auto valid = [](const std::wstring &name) {
+    return !name.empty() && name != L"名称解码失败" && name != L"非法字符";
+  };
+  if (!session || !table || !jobs) {
+    for (uint32_t i = 0; i < jobs; ++i)
+      names.push_back(fallback(i));
+    return names;
+  }
+  const auto readRow = [&](uint32_t index, uint32_t stride,
+                           uint32_t width) -> std::wstring {
+    try {
+      return decodeGameText(
+          session->read(checkedAddress(table, uint64_t(index) * stride,
+                                       stride),
+                        width));
+    } catch (...) {
+      return {};
+    }
+  };
+  uint32_t stride = 0;
+  if (readRow(0, 9, 9) == L"群雄")
+    stride = 9;
+  else if (readRow(0, 16, 15) == L"群雄")
+    stride = 16;
+  if (stride) {
+    for (uint32_t i = 0; i < jobs; ++i) {
+      const auto name = readRow(i, stride, stride == 9 ? 9 : 15);
+      names.push_back(valid(name) ? name : fallback(i));
+    }
+    return names;
+  }
+  // Pointer table: each 4-byte entry references a NUL-terminated name.
+  bool pointerLayout = false;
+  uint32_t first = 0;
+  try {
+    first = session->u(checkedAddress(table, 0, 4), 4);
+  } catch (...) {
+  }
+  if (first >= 0x00400000 && first < 0x80000000) {
+    try {
+      pointerLayout = valid(decodeGameText(session->readActual(first, 32)));
+    } catch (...) {
+    }
+  }
+  for (uint32_t i = 0; i < jobs; ++i) {
+    std::wstring name;
+    if (pointerLayout) {
+      try {
+        const auto pointer =
+            session->u(checkedAddress(table, uint64_t(i) * 4, 4), 4);
+        if (pointer)
+          name = decodeGameText(session->readActual(pointer, 32));
+      } catch (...) {
+      }
+    } else {
+      // Unknown layout: keep the classic 9-byte interpretation so renamed
+      // MOD job tables still resolve instead of collapsing to 兵种N.
+      name = readRow(i, 9, 9);
+    }
+    names.push_back(valid(name) ? name : fallback(i));
+  }
+  return names;
+}
+
+bool resolveFatalPerson(uint16_t raw, uint16_t shown, uint16_t selected,
+                        uint16_t personCount, uint16_t &value) {
+  if (selected == shown) {
+    value = raw;
+    return true;
+  }
+  if (selected > personCount)
+    return false;
+  value = selected;
+  return true;
+}
+
+uint8_t mergeOursFlag(uint8_t raw, bool checked) {
+  if (checked == (raw == 0))
+    return raw;
+  return checked ? 0 : 0xff;
+}
+
+uint8_t mergeActionFlag(uint8_t raw, bool action) {
+  return action ? uint8_t(raw | 6) : uint8_t(raw & 0xf9);
+}
+
+uint8_t mergeLegacyHealth(uint8_t raw, bool paralysis, bool silence, bool chaos,
+                          bool poison) {
+  auto value = uint8_t(raw & 0xe1);
+  if (paralysis)
+    value |= 0x02;
+  if (silence)
+    value |= 0x04;
+  if (chaos)
+    value |= 0x08;
+  if (poison)
+    value |= 0x10;
+  return value;
+}
+
 PersonRecord PersonService::read(uint16_t id) const {
   if (id >= profile_.limit("person_count", 1024))
     throw Error("人物编号越界");
@@ -188,37 +388,38 @@ battleRowEntries(MemorySession &session, const EngineProfile &profile,
     putNumber(replacement, o, w, v);
   };
   auto save = profile.address("save_state", 0x004B0770);
-  if ((session.u(checkedAddress(save, 6, 1), 1) & 1) == 0) {
-    put(0x10, 4, r.hp);
-    put(0x14, 4, r.mp);
-  } else {
-    put(0, 2, r.dataId);
-    put(4, 1, r.displaySlot);
-    put(5, 1, r.faction);
-    put(6, 1, r.x);
-    put(7, 1, r.y);
-    put(8, 1, r.targetSlot);
-    put(9, 1, r.strategyX);
-    put(0xa, 1, r.strategyY);
-    put(0xc, 1, r.visibility);
-    put(0xd, 1, r.action);
-    put(0xe, 1, r.ai);
-    put(0xf, 1, r.direction);
-    put(0x10, 4, r.hp);
-    put(0x14, 4, r.mp);
-    for (size_t i = 0; i < 6 && 0x18 + i < stride; ++i)
-      put(0x18 + i, 1, r.buffs[i]);
-    put(0x1e, 1, r.health);
-    if (stride > 0x23) {
-      put(0x20, 1, r.targetX);
-      put(0x21, 1, r.targetY);
-      put(0x22, 1, r.field22);
-      put(0x23, 1, r.field23);
-    }
-    for (size_t i = 0; i < 6 && 0x24 + i * 2 < stride; ++i)
-      put(0x24 + i * 2, 1, r.expanded[i]);
-  }
+  const bool fullSave =
+      (session.u(checkedAddress(save, 6, 1), 1) & 1) != 0;
   std::vector<CompareWriteEntry> entries;
+  if (!fullSave) {
+    // Python 在非 RS 战场状态只写当前 HP/MP，不写 SP 或其他字段。
+    put(0x10, 4, r.hp);
+    put(0x14, 4, r.mp);
+    entries.push_back({at, expected, replacement, false, false});
+    return entries;
+  }
+  put(0, 2, r.dataId);
+  // 不写 displaySlot/faction/visibility/x/y：这些字段由游戏维护，
+  // 页面不编辑，写回只会把游戏在页面加载后的更新拉回旧值。
+  put(8, 1, r.targetSlot);
+  put(9, 1, r.strategyX);
+  put(0xa, 1, r.strategyY);
+  put(0xd, 1, r.action);
+  put(0xe, 1, r.ai);
+  put(0xf, 1, r.direction);
+  put(0x10, 4, r.hp);
+  put(0x14, 4, r.mp);
+  for (size_t i = 0; i < 6 && 0x18 + i < stride; ++i)
+    put(0x18 + i, 1, r.buffs[i]);
+  put(0x1e, 1, r.health);
+  if (stride > 0x23) {
+    put(0x20, 1, r.targetX);
+    put(0x21, 1, r.targetY);
+    put(0x22, 1, r.field22);
+    put(0x23, 1, r.field23);
+  }
+  for (size_t i = 0; i < 6 && 0x24 + i * 2 < stride; ++i)
+    put(0x24 + i * 2, 1, r.expanded[i]);
   entries.push_back({at, expected, replacement, false, false});
   if (r.dataId != 0xffff) {
     auto sp =
@@ -229,9 +430,49 @@ battleRowEntries(MemorySession &session, const EngineProfile &profile,
   }
   return entries;
 }
+static std::vector<CompareWriteEntry> battleStateEntries(
+    MemorySession &session, const EngineProfile &profile,
+    const BattleState &state) {
+  auto save = profile.address("save_state", 0x004B0770);
+  auto battleState = profile.address("battle_state", 0x004B3D08);
+  std::vector<CompareWriteEntry> entries;
+  auto add = [&](uint32_t address, uint64_t value, size_t width) {
+    auto before = session.read(address, width);
+    Bytes after(width);
+    putNumber(after, 0, width, value);
+    entries.push_back({address, before, after, false, false});
+  };
+  add(battleState + 3, state.turnLimit, 1);
+  add(battleState + 2, state.currentTurn ? state.currentTurn - 1 : 0, 1);
+  auto scenario = uint8_t(session.u(save + 6, 1));
+  if ((scenario & 1) && state.nextScenario >= 1 && state.nextScenario <= 128)
+    add(save + 6, uint8_t(state.nextScenario * 2 - 1), 1);
+  static const uint8_t weather[] = {0, 3, 4, 5, 0x16};
+  if (state.weather < 5)
+    add(battleState + 4, weather[state.weather], 1);
+  // Python 保存时无条件把季节字段清零。
+  add(battleState + 0x11, 0, 1);
+  return entries;
+}
 void BattleService::write(size_t slot, const BattleRecord &value) {
   session_->compareExchangeTransaction(
       battleRowEntries(*session_, profile_, slot, value));
+}
+void BattleService::writeDirection(size_t slot, uint8_t direction) {
+  auto stride = profile_.limit("battle_stride", profile_.is66() ? 0x30 : 0x24);
+  auto base = profile_.address("battle_units", 0x004A7B20);
+  auto count = uint64_t(profile_.limit("battle_ours", 20)) +
+               profile_.limit("battle_friends", 40) +
+               profile_.limit("battle_enemies", 190);
+  if (slot >= count || stride < 0x24)
+    throw Error("战场槽位越界");
+  auto at = checkedAddress(base, uint64_t(slot) * stride, stride);
+  auto expected = session_->read(at, stride);
+  auto replacement = expected;
+  putNumber(replacement, 0x0f, 1, direction);
+  if (replacement != expected)
+    session_->compareExchangeTransaction(
+        {{at, expected, replacement, false, false}});
 }
 void BattleService::writeRows(
     const std::vector<std::pair<size_t, BattleRecord>> &rows) {
@@ -247,23 +488,8 @@ void BattleService::writeRows(
 void BattleService::writePage(size_t slot, const BattleRecord &value,
                               const BattleState &state) {
   auto entries = battleRowEntries(*session_, profile_, slot, value);
-  auto stateAddress = profile_.address("battle_state", 0x004B3D08);
-  auto saveAddress = profile_.address("save_state", 0x004B0770);
-  auto add = [&](uint32_t address, uint64_t value, size_t width) {
-    auto before = session_->read(address, width);
-    Bytes after(width);
-    putNumber(after, 0, width, value);
-    entries.push_back({address, before, after, false, false});
-  };
-  add(stateAddress + 3, state.turnLimit, 1);
-  add(stateAddress + 2, state.currentTurn ? state.currentTurn - 1 : 0, 1);
-  auto scenario = uint8_t(session_->u(saveAddress + 6, 1));
-  if ((scenario & 1) && state.nextScenario <= 128)
-    add(saveAddress + 6, uint8_t(state.nextScenario * 2 - 1), 1);
-  static const uint8_t weather[] = {0, 3, 4, 5, 0x16};
-  if (state.weather < 5)
-    add(stateAddress + 4, weather[state.weather], 1);
-  add(stateAddress + 0x11, state.season, 1);
+  auto stateEntries = battleStateEntries(*session_, profile_, state);
+  entries.insert(entries.end(), stateEntries.begin(), stateEntries.end());
   session_->compareExchangeTransaction(entries);
 }
 BattleState BattleStateService::read() const {
@@ -284,25 +510,8 @@ BattleState BattleStateService::read() const {
   return b;
 }
 void BattleStateService::write(const BattleState &b) {
-  auto save = profile_.address("save_state", 0x004B0770),
-       state = profile_.address("battle_state", 0x004B3D08);
-  std::vector<CompareWriteEntry> entries;
-  auto add = [&](uint32_t address, uint64_t value, size_t width) {
-    auto before = session_->read(address, width);
-    Bytes after(width);
-    putNumber(after, 0, width, value);
-    entries.push_back({address, before, after, false, false});
-  };
-  add(state + 3, b.turnLimit, 1);
-  add(state + 2, b.currentTurn ? b.currentTurn - 1 : 0, 1);
-  auto scenario = uint8_t(session_->u(save + 6, 1));
-  if (scenario & 1 && b.nextScenario <= 128)
-    add(save + 6, uint8_t(b.nextScenario * 2 - 1), 1);
-  static const uint8_t weather[] = {0, 3, 4, 5, 0x16};
-  if (b.weather < 5)
-    add(state + 4, weather[b.weather], 1);
-  add(state + 0x11, b.season, 1);
-  session_->compareExchangeTransaction(entries);
+  session_->compareExchangeTransaction(
+      battleStateEntries(*session_, profile_, b));
 }
 void BattleStateService::applyGroupBuff(size_t first, size_t last, size_t buff,
                                         int value) {
@@ -474,37 +683,61 @@ void WarehouseService::clearConsumables() { setAllConsumables(0); }
 size_t WarehouseService::addAllTreasures(uint8_t level, uint8_t experience) {
   level = std::min<uint8_t>(level, 9);
   auto equipment = profile_.limit("equipment_count", 0);
-  auto table = profile_.address("item_table", 0);
-  if (!equipment || !table)
-    throw Error("当前画像尚未解析宝物表，不能执行一键全宝");
+  if (!equipment)
+    throw Error("当前画像尚未解析宝物数量");
   std::vector<uint8_t> treasures;
-  for (uint32_t id = 0; id < equipment; ++id) {
-    if ((profile_.version == EngineVersion::V61 ||
-         profile_.version == EngineVersion::V62 ||
-         profile_.version == EngineVersion::V63 ||
-         profile_.version == EngineVersion::V63MP) &&
-        id >= 87 && id < 130)
-      continue;
-    const bool flag = profile_.is66()
-                          ? session_->u(checkedAddress(
-                                            table, uint64_t(id) * 25 + 0x18, 1),
-                                        1, false) == 1
-                          : session_->u(checkedAddress(
-                                            table, uint64_t(id) * 25 + 0x14, 1),
-                                        1, false) != 0xff;
-    if (flag)
-      treasures.push_back(uint8_t(id));
+  std::vector<Bytes> rows;
+  const bool diskRows =
+      loadItemRowsFromDisk(profile_, session_->imagePath,
+                           std::min<uint32_t>(
+                               profile_.limit("item_count", equipment),
+                               equipment),
+                           rows);
+  if (diskRows) {
+    for (uint32_t id = 0; id < rows.size() && id < equipment; ++id)
+      if (itemRowIsTreasure(profile_, rows[id]))
+        treasures.push_back(uint8_t(id));
+  } else {
+    auto table = profile_.address("item_table", 0);
+    if (!table)
+      throw Error("当前画像尚未解析宝物表，不能执行一键全宝");
+    for (uint32_t id = 0; id < equipment; ++id) {
+      const bool flag =
+          profile_.is66()
+              ? session_->u(checkedAddress(table, uint64_t(id) * 25 + 0x18, 1),
+                            1, false) == 1
+              : (profile_.version == EngineVersion::V64 ||
+                         profile_.version == EngineVersion::V65
+                     ? session_->u(
+                           checkedAddress(table, uint64_t(id) * 25 + 0x18, 1),
+                           1, false) == 1
+                     : session_->u(
+                           checkedAddress(table, uint64_t(id) * 25 + 0x14, 1),
+                           1, false) != 0xff);
+      if (flag)
+        treasures.push_back(uint8_t(id));
+    }
   }
   size_t inserted = 0;
-  for (size_t slot = 0; slot < profile_.limit("warehouse_count", 200) &&
-                        inserted < treasures.size();
-       ++slot) {
-    if (readRecord(slot).item != 0xff)
+  const auto count = profile_.limit("warehouse_count", 200);
+  const auto records = readRecords(count);
+  std::vector<CompareWriteEntry> entries;
+  for (size_t slot = 0;
+       slot < records.size() && inserted < treasures.size(); ++slot) {
+    if (records[slot].item != 0xff)
       continue;
-    auto itemExperience =
+    const auto address = profile_.address("warehouse", 0x004B0783) +
+                         uint32_t(slot) * 3;
+    const auto itemExperience =
         experience == 0xff && level != 9 ? uint8_t(250) : experience;
-    writeRecord(slot, {treasures[inserted++], level, itemExperience});
+    entries.push_back({address,
+                       Bytes{records[slot].item, records[slot].level,
+                             records[slot].experience},
+                       Bytes{treasures[inserted++], level, itemExperience},
+                       false, false});
   }
+  if (!entries.empty())
+    session_->compareExchangeTransaction(entries);
   return inserted;
 }
 const VariableLayout &VariableService::layout(VariableKind kind) const {
@@ -536,8 +769,9 @@ bool VariableService::readBool(size_t index) const {
 }
 void VariableService::writeBool(size_t index, bool value) {
   const auto &l = layout(VariableKind::Boolean);
-  if (index >= l.recordCount)
-    throw Error("布尔编号必须在 0.." + std::to_string(l.recordCount - 1));
+  if (index >= l.writableCount)
+    throw Error("布尔编号 " + std::to_string(index) + " 只读：仅允许保存 0.." +
+                std::to_string(l.writableCount ? l.writableCount - 1 : 0));
   if (l.storage == VariableStorage::Bitset) {
     auto address = checkedAddress(l.base, index / 8, 1);
     auto byte = session_->u(address, 1, false);
@@ -556,8 +790,10 @@ void VariableService::writeBools(
   if (l.storage == VariableStorage::Bitset) {
     std::map<uint32_t, std::pair<uint8_t, uint8_t>> groups;
     for (const auto &value : values) {
-      if (value.first >= l.recordCount)
-        throw Error("布尔编号越界: " + std::to_string(value.first));
+      if (value.first >= l.writableCount)
+        throw Error("布尔编号 " + std::to_string(value.first) +
+                    " 只读：仅允许保存 0.." +
+                    std::to_string(l.writableCount ? l.writableCount - 1 : 0));
       auto address = checkedAddress(l.base, value.first / 8, 1);
       auto it = groups.find(address);
       if (it == groups.end()) {
@@ -576,8 +812,10 @@ void VariableService::writeBools(
                          Bytes{group.second.second}, false, false});
   } else {
     for (const auto &value : values) {
-      if (value.first >= l.recordCount)
-        throw Error("布尔编号越界: " + std::to_string(value.first));
+      if (value.first >= l.writableCount)
+        throw Error("布尔编号 " + std::to_string(value.first) +
+                    " 只读：仅允许保存 0.." +
+                    std::to_string(l.writableCount ? l.writableCount - 1 : 0));
       auto address =
           checkedAddress(l.base, uint64_t(value.first) * l.stride, l.width);
       auto expected = session_->read(address, l.width);
@@ -748,21 +986,29 @@ void LegacyAutoReturnPatch::set(const std::shared_ptr<MemorySession> &session,
       {state + 0x1E, {0x74, 0x02}},
   }};
   const Bytes patched{0x90, 0x90};
-  PatchManager manager(session);
+  bool allOriginal = true, allPatched = true;
   for (const auto &site : sites) {
     const Bytes original(site.original.begin(), site.original.end());
-    auto actual = session->actual(site.reference);
-    auto current = session->readActual(actual, 2);
-    if (current == original) {
-      if (enabled)
-        manager.apply(actual, original, patched);
-    } else if (current == patched) {
-      if (!enabled)
-        manager.restore(actual, patched, original);
-    } else {
+    const auto current = session->readActual(session->actual(site.reference), 2);
+    if (current == original)
+      allPatched = false;
+    else if (current == patched)
+      allOriginal = false;
+    else
       throw Error("自动回归站点原字节不匹配");
-    }
   }
+  if (!allOriginal && !allPatched)
+    throw Error("自动回归补丁站点状态不一致，拒绝接管");
+  if ((enabled && allPatched) || (!enabled && allOriginal))
+    return;
+  std::vector<CompareWriteEntry> entries;
+  for (const auto &site : sites) {
+    const Bytes original(site.original.begin(), site.original.end());
+    entries.push_back(
+        {site.reference, enabled ? original : patched,
+         enabled ? patched : original, false, true});
+  }
+  session->compareExchangeTransaction(entries);
 }
 uint32_t EffectService::table() const {
   auto pointer = profile_.address("effect_assign_pointer", 0);
@@ -799,7 +1045,8 @@ EffectRecord EffectService::read(size_t id) const {
   }
   return out;
 }
-void EffectService::write(size_t id, const EffectRecord &v) {
+CompareWriteEntry EffectService::entry(size_t id,
+                                       const EffectRecord &v) const {
   auto count = profile_.limit("effect_record_count",
                               profile_.limit("effect_count", 255));
   if (id >= count)
@@ -807,7 +1054,8 @@ void EffectService::write(size_t id, const EffectRecord &v) {
   auto base = table();
   auto stride = profile_.limit("effect_stride", profile_.is66() ? 16 : 8);
   auto at = checkedAddress(base, uint64_t(id) * stride, stride);
-  auto raw = session_->readActual(at, stride);
+  auto expected = session_->readActual(at, stride);
+  auto raw = expected;
   if (stride >= 16) {
     for (int i = 0; i < 4; ++i) {
       putNumber(raw, i * 3, 2, v.characters[i]);
@@ -823,8 +1071,10 @@ void EffectService::write(size_t id, const EffectRecord &v) {
     raw[6] = v.jobs[0];
     raw[7] = v.jobValues[0];
   }
-  session_->guardedCompareExchangeTransaction(
-      {{at, session_->readActual(at, stride), raw, true, false}});
+  return {at, expected, raw, true, false};
+}
+void EffectService::write(size_t id, const EffectRecord &v) {
+  session_->guardedCompareExchangeTransaction({entry(id, v)});
 }
 ExclusiveEffectRecord ExclusiveEffectService::read(size_t id) const {
   auto count = profile_.limit("effect_count", 255);
@@ -846,8 +1096,9 @@ ExclusiveEffectRecord ExclusiveEffectService::read(size_t id) const {
   }
   return out;
 }
-void ExclusiveEffectService::write(size_t id,
-                                   const ExclusiveEffectRecord &v) {
+CompareWriteEntry
+ExclusiveEffectService::entry(size_t id,
+                              const ExclusiveEffectRecord &v) const {
   auto count = profile_.limit("effect_count", 255);
   if (id >= count)
     throw Error("专属/套装特效编号越界");
@@ -865,8 +1116,11 @@ void ExclusiveEffectService::write(size_t id,
       raw[set + j] = v.setItems[i][j];
     raw[set + 3] = v.setValues[i];
   }
-  session_->guardedCompareExchangeTransaction(
-      {{at, expected, raw, false, false}});
+  return {at, expected, raw, false, false};
+}
+void ExclusiveEffectService::write(size_t id,
+                                   const ExclusiveEffectRecord &v) {
+  session_->guardedCompareExchangeTransaction({entry(id, v)});
 }
 uint32_t FatalService::table() const {
   auto pointer = profile_.address("fatal_pointer", 0);

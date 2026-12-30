@@ -153,7 +153,8 @@ int main() {
                            stateProfile);
   state.write(next);
   assert(stateMem->regions[0x400000][0x3000 + 4] == 0x16);
-  assert(stateMem->regions[0x400000][0x3000 + 0x11] == 5);
+  // Python 保存时会无条件把季节字段清零，C++ 版保持一致。
+  assert(stateMem->regions[0x400000][0x3000 + 0x11] == 0);
   for (uint8_t season = 0; season < 5; ++season) {
     stateMem->regions[0x400000][0x3000 + 0x11] = season;
     for (uint8_t raw = 0; raw < 6; ++raw) {

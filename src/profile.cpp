@@ -93,6 +93,7 @@ VariableLayout parseVariableLayout(const EngineProfile &profile,
                                           : 4u);
   out.recordCount = layout.value("recordCount", fallbackCount);
   out.browseCount = layout.value("browseRecordCount", out.recordCount);
+  out.writableCount = layout.value("writableRecordCount", out.recordCount);
   out.isSigned = layout.value("signed", fallbackSigned);
   out.msb0 = layout.value("bitOrder", std::string("msb0")) != "lsb0";
   if (out.storage == VariableStorage::Bitset) {
@@ -100,8 +101,15 @@ VariableLayout parseVariableLayout(const EngineProfile &profile,
     out.width = 1;
     if (out.browseCount > out.recordCount)
       out.recordCount = out.browseCount;
+    // Python BooleanLayout.from_mapping treats an unverified bitset as
+    // browse-only.  The Win32 build keeps the documented 0..1535 write
+    // domain instead of disabling the feature, but never widens it to the
+    // browse tail (1536..2047) whose native use is unconfirmed.
+    if (layout.value("formatVerified", false) != true)
+      out.writableCount = std::min<uint32_t>(out.writableCount, 1536u);
   }
-  out.writableCount = out.recordCount;
+  if (out.writableCount > out.recordCount)
+    out.writableCount = out.recordCount;
   return out;
 }
 
@@ -119,6 +127,14 @@ void parseVariableLayouts(EngineProfile &profile) {
     profile.intVariables.base = 0x00502000;
   if (profile.ptrVariables.base == 0)
     profile.ptrVariables.base = 0x00506000;
+  // Legacy DWORD BOOLs keep the documented 0..1535 domain.  The physical
+  // array extends further, but 1536..4095 has no verified native meaning and
+  // overlaps adjacent tables on some bases.
+  if (!profile.is66())
+    profile.boolVariables.writableCount =
+        std::min<uint32_t>(profile.boolVariables.writableCount, 1536u);
+  profile.limits["variable_bool_writable_count"] =
+      profile.boolVariables.writableCount;
 }
 
 struct PatternEntry {
@@ -380,6 +396,17 @@ EngineProfile ProfileRegistry::legacy(int version) const {
   }
 
   parseVariableLayouts(profile);
+  if (version == 6 && profile.boolVariables.writableCount == 0) {
+    // The static catalog intentionally leaves the packed BOOL domain
+    // unverified.  The tool keeps the documented 0..1535 write domain and
+    // 1536..2047 browse tail until the runtime signatures confirm it.
+    profile.boolVariables.recordCount = 1536;
+    profile.boolVariables.writableCount = 1536;
+    profile.boolVariables.browseCount = 2048;
+    profile.limits["variable_bool_count"] = 1536;
+    profile.limits["variable_bool_browse_count"] = 2048;
+    profile.limits["variable_bool_writable_count"] = 1536;
+  }
   return profile;
 }
 
@@ -411,11 +438,21 @@ void ProfileRegistry::enrichLegacyDirect(EngineProfile &profile,
   const bool expanded = profile.version == EngineVersion::V64 ||
                         profile.version == EngineVersion::V65;
   if (standard66) {
-    profile.limits["item_count"] = 255;
-    profile.limits["item_record_count"] = 256;
+    // detect() already applied the disk layout (255/256/512 rows).  Keep an
+    // active Star extension or a real row 255; only reset the plain 255-row
+    // default when no extension was proven.
+    const bool itemExtension =
+        profile.limit("item_extension_active", 0) != 0 ||
+        profile.limit("item_record_count", 256) > 256 ||
+        profile.limit("item_count", 255) > 255;
+    if (!itemExtension) {
+      profile.limits["item_count"] = 255;
+      profile.limits["item_record_count"] = 256;
+    }
     profile.limits["equipment_count"] = 160;
     profile.limits["item_name_size"] = 15;
-    profile.limits["item_extension_active"] = 0;
+    profile.limits["item_extension_active"] =
+        itemExtension ? profile.limit("item_extension_active", 0) : 0;
     ConsumableSpec spec;
     std::string reason;
     std::vector<ConsumableSpec> candidates;
@@ -505,14 +542,14 @@ void ProfileRegistry::enrichLegacyDirect(EngineProfile &profile,
       profile.boolVariables.storage = VariableStorage::Bitset;
       profile.boolVariables.stride = 1;
       profile.boolVariables.width = 1;
-      profile.boolVariables.recordCount = 2048;
-      profile.boolVariables.writableCount = 2048;
+      profile.boolVariables.recordCount = 1536;
+      profile.boolVariables.writableCount = 1536;
       profile.boolVariables.browseCount = 2048;
       profile.boolVariables.isSigned = false;
       profile.boolVariables.msb0 = true;
-      profile.limits["variable_bool_count"] = 2048;
+      profile.limits["variable_bool_count"] = 1536;
       profile.limits["variable_bool_browse_count"] = 2048;
-      profile.limits["variable_bool_writable_count"] = 2048;
+      profile.limits["variable_bool_writable_count"] = 1536;
     } else if (dwordCount) {
       profile.boolVariables.storage = VariableStorage::Array;
       profile.boolVariables.stride = 4;
@@ -528,14 +565,14 @@ void ProfileRegistry::enrichLegacyDirect(EngineProfile &profile,
       profile.boolVariables.storage = VariableStorage::Bitset;
       profile.boolVariables.stride = 1;
       profile.boolVariables.width = 1;
-      profile.boolVariables.recordCount = 2048;
-      profile.boolVariables.writableCount = 2048;
+      profile.boolVariables.recordCount = 1536;
+      profile.boolVariables.writableCount = 1536;
       profile.boolVariables.browseCount = 2048;
       profile.boolVariables.isSigned = false;
       profile.boolVariables.msb0 = true;
-      profile.limits["variable_bool_count"] = 2048;
+      profile.limits["variable_bool_count"] = 1536;
       profile.limits["variable_bool_browse_count"] = 2048;
-      profile.limits["variable_bool_writable_count"] = 2048;
+      profile.limits["variable_bool_writable_count"] = 1536;
     }
     profile.boolVariables.base = profile.address("bool_vars", 0x00492FC8);
     profile.metadata["boolean_diagnostics"] = {
@@ -558,8 +595,17 @@ void ProfileRegistry::enrichLegacyDirect(EngineProfile &profile,
                             150));
       profile.metadata["consumable_signature_verified"] = true;
     } else if (profile.consumables.valid()) {
+      // The catalog base profile is only a candidate.  Without the four
+      // runtime signatures the count array address is unproven; Python marks
+      // this feature unavailable and the Win32 build must not write it.
       profile.metadata["consumable_error"] = reason;
       profile.metadata["consumable_signature_verified"] = false;
+      profile.consumables = ConsumableSpec{};
+      profile.consumableItemIds.clear();
+      profile.addresses["consumable_counts"] = 0;
+      profile.limits["consumable_storage_count"] = 0;
+      profile.limits["consumable_id_min"] = 0;
+      profile.limits["consumable_ui_id_max"] = 0;
     }
     profile.limits["item_count"] = 255;
     profile.limits["item_record_count"] = 256;
@@ -700,6 +746,9 @@ EngineProfile ProfileRegistry::detect(const std::wstring &path,
     applyItemFileLayout(p, path);
     return p;
   }
+  // Code contracts outrank the often-stale 1.0.0.x version resource (Python
+  // _infer_engine_family).  A 6.6 modification may keep an 8-byte effect
+  // table, so only the 6.6 16-byte query contracts select V66 here.
   int resourceVersion = -1;
   DWORD ignored = 0;
   auto bytes = GetFileVersionInfoSizeW(path.c_str(), &ignored);
@@ -728,6 +777,52 @@ EngineProfile ProfileRegistry::detect(const std::wstring &path,
       }
     }
   }
+  const auto patterns = objectAt(catalog_, "patterns");
+  const auto patternHits = [&](const char *key) -> size_t {
+    if (!patterns.contains(key))
+      return 0;
+    try {
+      return image
+          .findSignature(
+              MaskedSignature::parse(patterns[key].get<std::string>()), true)
+          .size();
+    } catch (...) {
+      return 0;
+    }
+  };
+  const bool effect16 =
+      patternHits("EFFECT_LAYOUT_16_QUERY_PATTERN") ||
+      patternHits("EFFECT_LAYOUT_16_ABSOLUTE_COUNTER_QUERY_PATTERN") ||
+      patternHits("EFFECT_LAYOUT_16_IMPORTED_HELPER_QUERY_PATTERN");
+  const bool effect8 =
+      patternHits("EFFECT_LAYOUT_8_INITIALIZER_PATTERN") > 0 &&
+      resourceVersion != 6;
+  bool effect64 = false;
+  if (!effect16 && !effect8) {
+    try {
+      effect64 =
+          image
+              .findSignature(
+                  MaskedSignature::parse(
+                      "0F B6 45 F8 3C B3 77 ?? 6B C8 08 03 0D ?? ?? ?? ??"),
+                  true)
+              .size() > 0;
+    } catch (...) {
+    }
+  }
+  if (effect16 || effect8 || effect64) {
+    const int version = effect16 ? 6 : (effect8 ? 5 : 0);
+    auto p = legacy(version);
+    p.identity = digest;
+    p.imageBase = image.imageBase();
+    p.imageSize = image.imageSize();
+    p.variantName = effect16 ? "代码契约画像（6.6 16字节特效表）"
+                             : (effect8 ? "代码契约画像（6.5 8字节特效表）"
+                                        : "代码契约画像（6.4 固定特效表）");
+    enrichLegacyDirect(p, image);
+    applyItemFileLayout(p, path);
+    return p;
+  }
   if (resourceVersion >= 0) {
     auto p = legacy(resourceVersion);
     p.identity = digest;
@@ -748,6 +843,25 @@ EngineProfile ProfileRegistry::detect(const std::wstring &path,
     legacy65.variantName = "旧版签名画像，待运行时功能确认";
     enrichLegacyDirect(legacy65, image);
     if (legacy65.metadata.value("consumable_signature_verified", false)) {
+      // 6.4 and 6.5 share the consumable ABI.  The 6.4 fixed effect anchor
+      // lives at 0x00500C3B and must carry 0x00508998; use it to avoid
+      // classifying a 6.4 engine as the pointer-based 6.5 profile.
+      bool looks64 = false;
+      try {
+        looks64 =
+            number(image.readVA(0x00500C3B, 4), 0, 4) == 0x00508998;
+      } catch (...) {
+      }
+      if (looks64) {
+        auto legacy64 = legacy(0);
+        legacy64.identity = digest;
+        legacy64.imageBase = image.imageBase();
+        legacy64.imageSize = image.imageSize();
+        legacy64.variantName = "旧版签名画像（6.4 固定特效表）";
+        enrichLegacyDirect(legacy64, image);
+        applyItemFileLayout(legacy64, path);
+        return legacy64;
+      }
       applyItemFileLayout(legacy65, path);
       return legacy65;
     }

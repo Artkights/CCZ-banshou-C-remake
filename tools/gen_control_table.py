@@ -121,6 +121,17 @@ def c_string(value: str) -> str:
     return 'L"' + escaped + '"'
 
 
+def combo_items(widget):
+    """Static items of a QComboBox, in designer order."""
+    items = []
+    for item in widget.findall("./item"):
+        prop = property_value(item, "text")
+        node = prop.find("./string") if prop is not None else None
+        if node is not None and node.text:
+            items.append(html.unescape(node.text))
+    return items
+
+
 def main():
     root = ET.parse(UI).getroot()
     def page_of(widget, parent_map):
@@ -154,6 +165,7 @@ def main():
             "pointSize": point_size(widget),
             "align": alignment(widget),
             "visible": True,
+            "items": combo_items(widget) if cls == "QComboBox" else [],
         })
 
     for name, kind, page, x, y, w, h, text, size, align, visible in DYNAMIC:
@@ -161,6 +173,7 @@ def main():
             "name": name, "kind": kind, "page": page,
             "rect": (x, y, w, h), "text": text,
             "pointSize": size, "align": align, "visible": visible,
+            "items": [],
         })
 
     if len(records) != 315:
@@ -205,6 +218,21 @@ def main():
     lines += [
         "};",
         "static const size_t kWinControlCount = %d;" % len(records),
+        "",
+        "// Static combo-box items copied from the .ui file.  The runtime",
+        "// appends them after WM_SETFONT; data is the item index.",
+        "struct WinComboItemDesc { const wchar_t *control; const wchar_t *text; };",
+        "static const WinComboItemDesc kWinComboItems[] = {",
+    ]
+    combo_count = 0
+    for record in records:
+        for item in record["items"]:
+            lines.append("    {%s, %s}," % (
+                c_string(record["name"]), c_string(item)))
+            combo_count += 1
+    lines += [
+        "};",
+        "static const size_t kWinComboItemCount = %d;" % combo_count,
         "",
         "// Toolbar buttons mirror the 8 QActions in the .ui file.",
         "struct WinToolDesc { int id; int page; const wchar_t *text; };",

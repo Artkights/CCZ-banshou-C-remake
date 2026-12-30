@@ -7,7 +7,7 @@ struct DiyRow {
     std::vector<std::string> trailingColumns;
     size_t sourceLine=0;
 };
-struct DiyExpandedRow { size_t sourceRow=0, repeatIndex=0; uint32_t address=0, value=0; uint8_t width=0; std::string label, kind, explanation; };
+struct DiyExpandedRow { size_t sourceRow=0, repeatIndex=0; uint32_t address=0, value=0; uint8_t width=0; Bytes raw; std::string label, kind, explanation; };
 class DiyCsv {
     std::vector<DiyRow> rows_; std::vector<size_t> sectionStarts_;
 public:

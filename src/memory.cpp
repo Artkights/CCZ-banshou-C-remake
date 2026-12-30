@@ -3,12 +3,10 @@
 #include <psapi.h>
 #include <algorithm>
 namespace banshou {
-ProcessInfo locateProcess(HWND window) {
-    if (!window || !IsWindow(window)) throw Error("目标窗口已关闭或无效");
-    ProcessInfo info; info.window = window;
-    GetWindowThreadProcessId(window, &info.pid);
-    if (!info.pid || info.pid == GetCurrentProcessId()) throw Error("请选择游戏窗口");
-    Handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, info.pid));
+ProcessInfo locateProcessByPid(DWORD pid) {
+    if (!pid || pid == GetCurrentProcessId()) throw Error("请选择游戏窗口");
+    ProcessInfo info; info.pid = pid;
+    Handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid));
     if (!process) winError("OpenProcess(identity)");
     FILETIME created{}, exited{}, kernel{}, user{};
     if (!GetProcessTimes(process.get(), &created, &exited, &kernel, &user)) winError("GetProcessTimes");
@@ -18,14 +16,37 @@ ProcessInfo locateProcess(HWND window) {
     info.path.resize(length);
     Handle snapshot;
     for (int attempt=0; attempt<4; ++attempt) {
-        snapshot.reset(CreateToolhelp32Snapshot(TH32CS_SNAPMODULE|TH32CS_SNAPMODULE32, info.pid));
+        snapshot.reset(CreateToolhelp32Snapshot(TH32CS_SNAPMODULE|TH32CS_SNAPMODULE32, pid));
         if (snapshot || GetLastError()!=ERROR_BAD_LENGTH) break;
     }
     if (!snapshot) winError("CreateToolhelp32Snapshot(modules)");
     MODULEENTRY32W module{}; module.dwSize=sizeof(module);
     if (!Module32FirstW(snapshot.get(), &module)) winError("Module32FirstW");
     info.base = uint32_t(reinterpret_cast<uintptr_t>(module.modBaseAddr)); info.size=module.modBaseSize;
-    if (WaitForSingleObject(process.get(),0)!=WAIT_TIMEOUT || !IsWindow(window)) throw Error("游戏在附加期间退出");
+    struct WindowContext { DWORD pid = 0; HWND visible = nullptr; HWND any = nullptr; } context{pid};
+    EnumWindows([](HWND window, LPARAM parameter) -> BOOL {
+        auto *context = reinterpret_cast<WindowContext *>(parameter);
+        DWORD owner = 0;
+        GetWindowThreadProcessId(window, &owner);
+        if (owner != context->pid) return TRUE;
+        if (!context->any) context->any = window;
+        if (IsWindowVisible(window)) {
+            wchar_t title[256] = {};
+            GetWindowTextW(window, title, 256);
+            if (title[0]) { context->visible = window; return FALSE; }
+        }
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&context));
+    info.window = context.visible ? context.visible : context.any;
+    if (WaitForSingleObject(process.get(),0)!=WAIT_TIMEOUT) throw Error("游戏在附加期间退出");
+    return info;
+}
+ProcessInfo locateProcess(HWND window) {
+    if (!window || !IsWindow(window)) throw Error("目标窗口已关闭或无效");
+    DWORD pid = 0;
+    GetWindowThreadProcessId(window, &pid);
+    auto info = locateProcessByPid(pid);
+    info.window = window;
     DWORD check{}; GetWindowThreadProcessId(window,&check);
     if (check!=info.pid) throw Error("目标窗口进程已变化");
     return info;
